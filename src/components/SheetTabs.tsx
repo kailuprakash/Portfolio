@@ -45,14 +45,14 @@ export default function SheetTabs({
         "india",
         "🇮🇳 India",
         indiaCount,
-        "Indian (NSE/BSE) portfolio — holdings and sold shares",
+        "Indian (NSE/BSE) portfolio — active and inactive shares",
         "bg-white text-[#b45309]"
       )}
       {tab(
         "us",
         "🇺🇸 US",
         usCount,
-        "US portfolio — holdings and sold shares",
+        "US portfolio — active and inactive shares",
         "bg-white text-[#217346]"
       )}
     </div>

@@ -10,8 +10,6 @@ export type SheetData = {
   totals?: string[][];
 };
 
-export type ExportFormat = "xlsx" | "csv";
-
 /* ---------- Import ---------- */
 
 export type ParsedHolding = {
@@ -229,10 +227,6 @@ function download(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function csvCell(v: string): string {
-  return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-}
-
 function sheetMatrix(s: SheetData): string[][] {
   const m: string[][] = [s.headers, ...s.rows];
   if (s.totals?.length) {
@@ -254,30 +248,9 @@ function colWidths(matrix: string[][]): { wch: number }[] {
   return widths.map((w) => ({ wch: Math.min(Math.max(w + 2, 8), 40) }));
 }
 
-/**
- * Export one or more sheets as a single file.
- * - xlsx: a real workbook with one tab per sheet
- * - csv:  one combined CSV with a titled section per sheet
- */
-export function exportSheets(
-  sheets: SheetData[],
-  format: ExportFormat,
-  baseName = "portfolio"
-) {
+/** Export one or more sheets as a single .xlsx workbook, one tab per sheet. */
+export function exportSheets(sheets: SheetData[], baseName = "portfolio") {
   const stamp = new Date().toISOString().slice(0, 10);
-
-  if (format === "csv") {
-    const parts = sheets.map((s) => {
-      const lines = sheetMatrix(s).map((r) => r.map(csvCell).join(","));
-      return `${csvCell(`=== ${s.name} ===`)}\n${lines.join("\n")}`;
-    });
-    download(
-      new Blob([parts.join("\n\n")], { type: "text/csv;charset=utf-8;" }),
-      `${baseName}-${stamp}.csv`
-    );
-    return;
-  }
-
   const wb = XLSX.utils.book_new();
   for (const s of sheets) {
     const matrix = sheetMatrix(s);

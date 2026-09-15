@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PortfolioSheet from "./PortfolioSheet";
 import SoldSection, { SaleRow, buildSoldSheetData, saleCurrency } from "./SoldSection";
 import SheetTabs, { TabKey } from "./SheetTabs";
-import { exportSheets, type ExportFormat, type SheetData } from "@/lib/export";
+import { exportSheets, type SheetData } from "@/lib/export";
 import ImportDialog from "./ImportDialog";
 
 export default function Workbook() {
@@ -64,20 +64,17 @@ export default function Workbook() {
     []
   );
 
-  const handleExport = useCallback(
-    (format: ExportFormat) => {
+  const handleExport = useCallback(() => {
       const sheets: SheetData[] = [];
       const us = exportRefs.current.USD?.();
       const india = exportRefs.current.INR?.();
-      if (us) sheets.push({ ...us, name: "US Holdings" });
-      if (usSales.length) sheets.push(buildSoldSheetData(usSales, "US Sold"));
-      if (india) sheets.push({ ...india, name: "India Holdings" });
+      if (us) sheets.push({ ...us, name: "US Active" });
+      if (usSales.length) sheets.push(buildSoldSheetData(usSales, "US Inactive"));
+      if (india) sheets.push({ ...india, name: "India Active" });
       if (indiaSales.length)
-        sheets.push(buildSoldSheetData(indiaSales, "India Sold"));
-      exportSheets(sheets, format, "my-portfolio");
-    },
-    [usSales, indiaSales]
-  );
+        sheets.push(buildSoldSheetData(indiaSales, "India Inactive"));
+    exportSheets(sheets, "my-portfolio");
+  }, [usSales, indiaSales]);
 
   const tabBar = (
     <SheetTabs

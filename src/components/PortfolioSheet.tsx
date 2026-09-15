@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import type { SaleRow as SoldRecord } from "./SoldSection";
-import type { ExportFormat, SheetData } from "@/lib/export";
+import type { SheetData } from "@/lib/export";
 import ColumnSettings from "./ColumnSettings";
 import SellDialog, { type SellResult } from "./SellDialog";
 import {
@@ -95,6 +95,8 @@ type ColDef = {
 
 
 const ROW_NUM_W = 44;
+const ROW_H = 26;
+const HEADER_H = 34;
 
 /* ---------- Formatting helpers ---------- */
 
@@ -430,7 +432,7 @@ export default function PortfolioSheet({
   /** How many closed trades this market has (for the status bar). */
   soldCount?: number;
   /** Export the whole workbook (both sheets). */
-  onExport?: (format: ExportFormat) => void;
+  onExport?: () => void;
   /** Register this sheet's export-data provider with the workbook. */
   registerExportData?: (fn: () => SheetData) => void;
   /** Open the workbook import dialog. */
@@ -447,7 +449,6 @@ export default function PortfolioSheet({
   /** Anchor of a multi-cell range; null when only one cell is selected. */
   const [anchor, setAnchor] = useState<{ r: number; c: number } | null>(null);
   const [dragSel, setDragSel] = useState(false);
-  const [clipNote, setClipNote] = useState("");
   const [editing, setEditing] = useState<{ r: number; c: number; value: string } | null>(null);
   const [status, setStatus] = useState<string>("Ready");
   // This sheet shows exactly one market; the tab decides which.
@@ -595,6 +596,7 @@ export default function PortfolioSheet({
   const [sortBy, setSortBy] = useState<SortState>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const rowsRef = useRef<HoldingRow[]>(rows);
   rowsRef.current = rows;
@@ -892,7 +894,7 @@ export default function PortfolioSheet({
 
   /**
    * Sell (fully or partially) the selected holding: logs a record on the
-   * Sold sheet and reduces/removes the position here.
+   * Inactive Shares list and reduces/removes the position here.
    */
   /** Open the sell dialog for the selected holding. */
   const sellRow = useCallback(() => {
@@ -928,7 +930,7 @@ export default function PortfolioSheet({
     setStatus("Recording sale…");
     try {
       // Resolve the company name: the row's own name, else the live quote,
-      // else fetch it now so the Sold sheet always shows a name.
+      // else fetch it now so Inactive Shares always shows a name.
       let saleName = row.name.trim() || q?.shortName || "";
       if (!saleName) {
         try {
@@ -1060,6 +1062,44 @@ export default function PortfolioSheet({
     }
   }, [refreshQuotes, market]);
 
+  /**
+   * Keep the active cell visible. The left edge is obscured by the frozen
+   * row-number gutter plus the frozen Symbol column, and the top by the
+   * sticky header row, so those offsets are subtracted from the viewport.
+   */
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!sc || COLS.length === 0) return;
+
+    const col = COLS[sel.c];
+    if (!col) return;
+
+    // Horizontal: x position of the cell within the grid.
+    let x = ROW_NUM_W;
+    for (let i = 0; i < sel.c; i++) x += COLS[i]?.width ?? 0;
+    const frozenW = ROW_NUM_W + (COLS[0]?.width ?? 0);
+    // Column 0 is frozen and always visible — never scroll for it.
+    const left = sel.c === 0 ? 0 : x;
+    const right = x + col.width;
+
+    if (sel.c === 0) {
+      sc.scrollLeft = 0;
+    } else if (left - frozenW < sc.scrollLeft) {
+      // Cell is hidden behind the frozen columns — bring it just clear.
+      sc.scrollLeft = Math.max(0, left - frozenW);
+    } else if (right > sc.scrollLeft + sc.clientWidth) {
+      sc.scrollLeft = right - sc.clientWidth;
+    }
+
+    // Vertical: rows are a fixed height, header is sticky on top.
+    const y = sel.r * ROW_H;
+    if (y < sc.scrollTop) {
+      sc.scrollTop = y;
+    } else if (y + ROW_H > sc.scrollTop + sc.clientHeight - HEADER_H) {
+      sc.scrollTop = y + ROW_H - sc.clientHeight + HEADER_H;
+    }
+  }, [sel.r, sel.c, COLS]);
+
   /** Normalised bounds of the current selection rectangle. */
   const range = useMemo(() => {
     const a = anchor ?? sel;
@@ -1079,176 +1119,6 @@ export default function PortfolioSheet({
 
   const rangeCount =
     (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1);
-
-  /** Copy the selected rectangle to the clipboard as TSV (Excel-friendly). */
-  const copyRange = useCallback(async () => {
-    const lines: string[] = [];
-    for (let r = range.r1; r <= range.r2; r++) {
-      const row = visibleRef.current[r];
-      if (!row) continue;
-      const q = quotes[row.symbol.toUpperCase()];
-      const cells: string[] = [];
-      for (let c = range.c1; c <= range.c2; c++) {
-        const col = COLS[c];
-        if (!col) continue;
-        // Copy raw values for editable cells so round-tripping works;
-        // computed cells copy their displayed text.
-        cells.push(
-          col.editable
-            ? rawEditValue(row, col.key)
-            : displayValue(row, q, col.key)
-        );
-      }
-      lines.push(cells.join("\t"));
-    }
-    const tsv = lines.join("\n");
-    try {
-      await navigator.clipboard.writeText(tsv);
-      setClipNote(`Copied ${rangeCount} cell${rangeCount === 1 ? "" : "s"}`);
-      setTimeout(() => setClipNote(""), 2000);
-    } catch {
-      setStatus("Copy failed — clipboard unavailable");
-    }
-  }, [range, rangeCount, quotes, COLS]);
-
-  /**
-   * Paste TSV/CSV from Excel starting at the selected cell. Creates new rows
-   * as needed and writes every affected cell to the database.
-   */
-  const pasteFrom = useCallback(
-    async (text: string) => {
-      const grid = text
-        .replace(/\r\n?/g, "\n")
-        .replace(/\n$/, "")
-        .split("\n")
-        .map((line) => (line.includes("\t") ? line.split("\t") : line.split(/\s*,\s*/)));
-      if (grid.length === 0) return;
-
-      const startR = range.r1;
-      const startC = range.c1;
-      setStatus("Pasting…");
-
-      // Rows that already exist and will be updated in place.
-      const targets: (HoldingRow | null)[] = [];
-      for (let i = 0; i < grid.length; i++) {
-        targets.push(visibleRef.current[startR + i] ?? null);
-      }
-
-      // Create any rows the paste needs beyond the end of the sheet.
-      const needed = targets.filter((t) => t === null).length;
-      const created: HoldingRow[] = [];
-      for (let i = 0; i < needed; i++) {
-        try {
-          const res = await fetch("/api/holdings", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              market,
-              symbol: "",
-              name: "",
-              quantity: 0,
-              buyPrice: 0,
-            }),
-          });
-          if (res.ok) created.push(await res.json());
-        } catch {
-          /* stop creating on failure */
-        }
-      }
-      if (created.length) setRows((prev) => [...prev, ...created]);
-
-      let ci = 0;
-      const resolved = targets.map((t) => t ?? created[ci++] ?? null);
-      const symbolsToQuote: string[] = [];
-      const updates: { row: HoldingRow; patch: Record<string, unknown> }[] = [];
-
-      grid.forEach((cells, ri) => {
-        const row = resolved[ri];
-        if (!row) return;
-        const patch: Record<string, unknown> = {};
-        const custom: Record<string, string> = { ...(row.custom ?? {}) };
-        let touchedCustom = false;
-
-        cells.forEach((raw, cj) => {
-          const col = COLS[startC + cj];
-          if (!col || !col.editable) return; // skip computed columns
-          const value = raw.trim();
-          if (!(col.key in BUILTIN_META)) {
-            custom[col.key] = value;
-            touchedCustom = true;
-            return;
-          }
-          switch (col.key) {
-            case "symbol": {
-              const sym = normaliseSymbol(value, market);
-              patch.symbol = sym;
-              if (sym) symbolsToQuote.push(sym);
-              break;
-            }
-            case "name":
-              patch.name = value;
-              break;
-            case "quantity":
-              patch.quantity = num(value);
-              break;
-            case "buyPrice":
-              patch.buyPrice = num(value);
-              break;
-            case "buyDate": {
-              const d = value ? new Date(value) : null;
-              patch.buyDate =
-                value && d && !isNaN(d.getTime())
-                  ? d.toISOString().slice(0, 10)
-                  : null;
-              break;
-            }
-            case "notes":
-              patch.notes = value;
-              break;
-          }
-        });
-        if (touchedCustom) patch.custom = custom;
-        if (Object.keys(patch).length) updates.push({ row, patch });
-      });
-
-      // Optimistic local update.
-      setRows((prev) =>
-        prev.map((r) => {
-          const u = updates.find((x) => x.row.id === r.id);
-          if (!u) return r;
-          const n = { ...r };
-          const p = u.patch;
-          if (typeof p.symbol === "string") n.symbol = p.symbol;
-          if (typeof p.name === "string") n.name = p.name;
-          if (p.quantity !== undefined) n.quantity = String(p.quantity);
-          if (p.buyPrice !== undefined) n.buyPrice = String(p.buyPrice);
-          if (p.buyDate !== undefined) n.buyDate = p.buyDate as string | null;
-          if (typeof p.notes === "string") n.notes = p.notes;
-          if (p.custom) n.custom = p.custom as Record<string, string>;
-          return n;
-        })
-      );
-
-      await Promise.all(
-        updates.map((u) =>
-          fetch(`/api/holdings/${u.row.id}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(u.patch),
-          }).catch(() => null)
-        )
-      );
-
-      if (symbolsToQuote.length) void refreshQuotes(symbolsToQuote);
-      const cellCount = grid.reduce((a, r) => a + r.length, 0);
-      setStatus(
-        `Pasted ${cellCount} cell${cellCount === 1 ? "" : "s"} into ${
-          updates.length
-        } row${updates.length === 1 ? "" : "s"}`
-      );
-    },
-    [range, COLS, market, refreshQuotes]
-  );
 
   /** Current open position for a symbol (used by the return dialog). */
   const lookupHolding = useCallback(
@@ -1353,16 +1223,6 @@ export default function PortfolioSheet({
         setSel({ r: nr, c: nc });
       };
 
-      // --- Clipboard -------------------------------------------------------
-      if (mod && (e.key === "c" || e.key === "C")) {
-        e.preventDefault();
-        void copyRange();
-        return;
-      }
-      if (mod && (e.key === "v" || e.key === "V")) {
-        // Let the paste event fire; it carries the clipboard payload.
-        return;
-      }
       if (mod && (e.key === "a" || e.key === "A")) {
         e.preventDefault();
         setAnchor({ r: 0, c: 0 });
@@ -1451,21 +1311,9 @@ export default function PortfolioSheet({
       startEditing,
       COLS,
       range,
-      copyRange,
     ]
   );
 
-  /** Native paste handler — receives Excel's TSV payload. */
-  const onGridPaste = useCallback(
-    (e: React.ClipboardEvent) => {
-      if (editing) return;
-      const text = e.clipboardData.getData("text/plain");
-      if (!text) return;
-      e.preventDefault();
-      void pasteFrom(text);
-    },
-    [editing, pasteFrom]
-  );
 
   const onInputKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1488,7 +1336,7 @@ export default function PortfolioSheet({
 
   const fxUsdInr = quotes[FX_SYMBOL]?.price ?? null;
 
-  // Share the live FX rate with the workbook (used by the Sold sheet).
+  // Share the live FX rate with the workbook (used by Inactive Shares).
   useEffect(() => {
     onFxChange?.(fxUsdInr);
   }, [fxUsdInr, onFxChange]);
@@ -1667,7 +1515,7 @@ export default function PortfolioSheet({
             <div className="min-w-0">
               <div className="truncate text-[11.5px] font-bold leading-tight tracking-tight">
                 {isIndia ? "India" : "US"}
-                <span className="hidden lg:inline"> Portfolio</span>
+                <span className="hidden lg:inline"> Active Shares</span>
                 <span className="opacity-70">.xlsx</span>
               </div>
               <div className="flex items-center gap-1 truncate text-[9px] leading-tight text-white/75">
@@ -1778,7 +1626,7 @@ export default function PortfolioSheet({
           onClick={sellRow}
           disabled={!selRow || !selRow.symbol.trim()}
           className="shrink-0 rounded border border-[#c8a800] bg-[#fff9e6] px-2 py-0.5 font-semibold text-[#8a5a00] hover:border-[#8a5a00] hover:bg-[#fdf0cc] disabled:opacity-40"
-          title="Sell this holding (full or partial) and log it on the Sold tab"
+          title="Sell this holding (full or partial) and move it to Inactive Shares"
         >
           💰 Sell
         </button>
@@ -1798,40 +1646,11 @@ export default function PortfolioSheet({
           {refreshing ? "⟳ Refreshing…" : "⟳ Refresh"}
         </button>
         <button
-          onClick={() => onExport?.("xlsx")}
+          onClick={() => onExport?.()}
           className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
-          title="Download both sheets (Holdings + Sold) as one Excel workbook"
+          title="Download Active and Inactive shares as one Excel workbook"
         >
           ⬇ Excel
-        </button>
-        <button
-          onClick={() => onExport?.("csv")}
-          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
-          title="Download both sheets as one combined CSV"
-        >
-          ⬇ CSV
-        </button>
-        <button
-          onClick={() => void copyRange()}
-          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
-          title="Copy the selected cells (Ctrl+C) — paste into Excel"
-        >
-          ⧉ Copy
-        </button>
-        <button
-          onClick={async () => {
-            try {
-              const t = await navigator.clipboard.readText();
-              if (t) void pasteFrom(t);
-              else setStatus("Clipboard is empty");
-            } catch {
-              setStatus("Press Ctrl+V to paste from Excel");
-            }
-          }}
-          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
-          title="Paste rows copied from Excel (Ctrl+V)"
-        >
-          📋 Paste
         </button>
         <button
           onClick={() => setColsOpen(true)}
@@ -1973,6 +1792,7 @@ export default function PortfolioSheet({
 
       {/* Grid */}
       <div
+        ref={scrollRef}
         className="flex-1 overflow-auto bg-white"
         onMouseDown={(e) => {
           // Only grab keyboard focus when the click is inside the holdings
@@ -1986,7 +1806,6 @@ export default function PortfolioSheet({
           ref={gridRef}
           tabIndex={0}
           onKeyDown={onGridKeyDown}
-          onPaste={onGridPaste}
           onMouseUp={() => setDragSel(false)}
           className="outline-none"
           style={{ width: totalWidth }}
@@ -2087,7 +1906,7 @@ export default function PortfolioSheet({
             <div className="p-6 text-slate-500">
               {filtersActive ? (
                 <>
-                  No holdings match the current filter.{" "}
+                  No active shares match the current filter.{" "}
                   <button
                     onClick={() => {
                       setDayFilter("all");
@@ -2101,8 +1920,8 @@ export default function PortfolioSheet({
                 </>
               ) : (
                 <>
-                  No {isIndia ? "Indian (NSE/BSE)" : "US-market"} holdings yet — add
-                  one below{isIndia ? " (e.g. RELIANCE.NS)" : " (e.g. AAPL)"}.
+                  No {isIndia ? "Indian (NSE/BSE)" : "US-market"} active shares yet
+                  — add one below{isIndia ? " (e.g. RELIANCE.NS)" : " (e.g. AAPL)"}.
                 </>
               )}
             </div>
@@ -2186,6 +2005,8 @@ export default function PortfolioSheet({
                         onMouseDown={(e) => {
                           if (isEditing) return;
                           if (editing) commitEdit("stay");
+                          // Make sure the grid owns the keyboard immediately.
+                          gridRef.current?.focus({ preventScroll: true });
                           if (e.shiftKey) {
                             // Extend the range from the existing anchor.
                             setAnchor((a) => a ?? { r: sel.r, c: sel.c });
@@ -2445,7 +2266,7 @@ export default function PortfolioSheet({
           )}
         </div>
 
-        {/* Sold shares for this market, directly below the holdings table */}
+        {/* Inactive shares for this market, below the active table */}
         {renderSoldSection?.(restoreSale, lookupHolding)}
       </div>
 
@@ -2480,15 +2301,10 @@ export default function PortfolioSheet({
               {range.r2 - range.r1 + 1}R × {range.c2 - range.c1 + 1}C selected
             </span>
           )}
-          {clipNote && (
-            <span className="mr-2 rounded bg-white px-1.5 font-semibold text-[#217346]">
-              {clipNote}
-            </span>
-          )}
           {filtersActive
-            ? `${matchCount}/${marketCount} holdings (filtered)`
-            : `${matchCount} holding${matchCount === 1 ? "" : "s"}`}
-          {soldCount > 0 && ` · ${soldCount} sold`}
+            ? `${matchCount}/${marketCount} active (filtered)`
+            : `${matchCount} active share${matchCount === 1 ? "" : "s"}`}
+          {soldCount > 0 && ` · ${soldCount} inactive`}
         </span>
         <span className="hidden xl:inline">
           {isIndia

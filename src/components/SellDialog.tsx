@@ -233,7 +233,7 @@ export default function SellDialog({
                   portfolio.
                 </>
               ) : parsed.q > 0 ? (
-                <>Full exit — the position moves to Sold Shares.</>
+                <>Full exit — the position moves to Inactive Shares.</>
               ) : (
                 <>Enter a quantity to preview.</>
               )}

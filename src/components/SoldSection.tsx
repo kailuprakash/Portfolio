@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SheetData } from "@/lib/export";
 import ReturnDialog, {
   type ReturnRequest,
@@ -47,7 +47,7 @@ type ColDef = {
 };
 
 const COLS: ColDef[] = [
-  { key: "symbol", label: "Symbol", width: 96, editable: true, align: "left" },
+  { key: "symbol", label: "Symbol", width: 190, editable: false, align: "left" },
   { key: "name", label: "Company / Asset", width: 175, editable: true, align: "left" },
   { key: "quantity", label: "Qty Sold", width: 84, editable: true, align: "right" },
   { key: "buyPrice", label: "Buy Price", width: 96, editable: true, align: "right" },
@@ -63,7 +63,7 @@ const COLS: ColDef[] = [
 ];
 
 const ROW_NUM_W = 44;
-const ACTION_W = 96;
+
 const LONG_TERM_DAYS = 365;
 
 /* ---------- Helpers ---------- */
@@ -184,29 +184,6 @@ function displayValue(row: SaleRow, key: ColKey): string {
   }
 }
 
-function rawEditValue(row: SaleRow, key: ColKey): string {
-  switch (key) {
-    case "symbol":
-      return row.symbol;
-    case "name":
-      return row.name;
-    case "quantity":
-      return num(row.quantity) === 0 ? "" : String(num(row.quantity));
-    case "buyPrice":
-      return num(row.buyPrice) === 0 ? "" : String(num(row.buyPrice));
-    case "sellPrice":
-      return num(row.sellPrice) === 0 ? "" : String(num(row.sellPrice));
-    case "buyDate":
-      return row.buyDate ?? "";
-    case "sellDate":
-      return row.sellDate ?? "";
-    case "notes":
-      return row.notes;
-    default:
-      return "";
-  }
-}
-
 /** Build export data for a set of sales (used by the workbook exporter). */
 export function buildSoldSheetData(rows: SaleRow[], name: string): SheetData {
   const body = rows
@@ -259,9 +236,10 @@ export default function SoldSection({
   accent: { bar: string; text: string; head: string; rowSel: string };
 }) {
   const [collapsed, setCollapsed] = useState(false);
-  const [editing, setEditing] = useState<{ id: number; key: ColKey; value: string } | null>(
-    null
-  );
+  /** Ids of selected sale rows (rows are selectable, not editable). */
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  /** Last row clicked, used as the anchor for shift-click ranges. */
+  const [lastClicked, setLastClicked] = useState<number | null>(null);
   const [note, setNote] = useState("");
   // Sort by any column, and filter by realized gain / loss.
   const [sortBy, setSortBy] = useState<{ key: ColKey; dir: "asc" | "desc" } | null>(
@@ -304,6 +282,7 @@ export default function SoldSection({
     });
   }, []);
   const sectionRef = useRef<HTMLDivElement>(null);
+  const shownRef = useRef<SaleRow[]>([]);
   // Pending return, driving the single-window return dialog.
   const [returnReq, setReturnReq] = useState<ReturnRequest | null>(null);
   const returnReqRef = useRef<ReturnRequest | null>(null);
@@ -384,6 +363,18 @@ export default function SoldSection({
     });
   }, [rows, plFilter, sortBy]);
 
+  shownRef.current = shown;
+
+  // Drop selections for rows that are no longer visible or were removed.
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const live = new Set(shown.map((r) => r.id));
+      const next = new Set([...prev].filter((id) => live.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [shown]);
+
   const totals = useMemo(() => {
     let cost = 0;
     let proceeds = 0;
@@ -411,61 +402,77 @@ export default function SoldSection({
 
   /* ----- Mutations ----- */
 
-  const persist = useCallback(
-    async (id: number, key: ColKey, value: string) => {
-      const payload: Record<string, string | number | null> = {};
-      if (key === "symbol") {
-        const sym = value.trim().toUpperCase();
-        payload.symbol = sym;
-        payload.currency =
-          sym.endsWith(".NS") || sym.endsWith(".BO") ? "INR" : "USD";
-      } else if (key === "name") payload.name = value;
-      else if (key === "quantity") payload.quantity = num(value);
-      else if (key === "buyPrice") payload.buyPrice = num(value);
-      else if (key === "sellPrice") payload.sellPrice = num(value);
-      else if (key === "buyDate") payload.buyDate = value.trim() || null;
-      else if (key === "sellDate") payload.sellDate = value.trim() || null;
-      else if (key === "notes") payload.notes = value;
-      else return;
-      try {
-        await fetch(`/api/sales/${id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-      } catch {
-        setNote("Save failed — check connection");
-      }
+  /**
+   * Row selection: plain click selects one, Ctrl/Cmd click toggles, and
+   * Shift click extends a contiguous range from the last clicked row.
+   */
+  const toggleRow = useCallback(
+    (id: number, index: number, e: React.MouseEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (e.shiftKey && lastClicked !== null) {
+          const a = Math.min(lastClicked, index);
+          const b = Math.max(lastClicked, index);
+          for (let i = a; i <= b; i++) {
+            const r = shownRef.current[i];
+            if (r) next.add(r.id);
+          }
+          return next;
+        }
+        if (mod) {
+          if (next.has(id)) next.delete(id);
+          else next.add(id);
+          return next;
+        }
+        // Plain click: select just this row, or clear if it was the only one.
+        if (next.size === 1 && next.has(id)) return new Set();
+        return new Set([id]);
+      });
+      setLastClicked(index);
     },
-    []
+    [lastClicked]
   );
 
-  const commit = useCallback(() => {
-    setEditing((ed) => {
-      if (!ed) return null;
-      const { id, key, value } = ed;
-      setRows((prev) =>
-        prev.map((r) => {
-          if (r.id !== id) return r;
-          const u = { ...r };
-          if (key === "symbol") {
-            u.symbol = value.trim().toUpperCase();
-            u.currency =
-              u.symbol.endsWith(".NS") || u.symbol.endsWith(".BO") ? "INR" : "USD";
-          } else if (key === "name") u.name = value;
-          else if (key === "quantity") u.quantity = String(num(value));
-          else if (key === "buyPrice") u.buyPrice = String(num(value));
-          else if (key === "sellPrice") u.sellPrice = String(num(value));
-          else if (key === "buyDate") u.buyDate = value.trim() || null;
-          else if (key === "sellDate") u.sellDate = value.trim() || null;
-          else if (key === "notes") u.notes = value;
-          return u;
-        })
+  const clearSelection = useCallback(() => setSelected(new Set()), []);
+
+  /** Summary of the current selection, shown in the header bar. */
+  const selStats = useMemo(() => {
+    const rowsSel = shown.filter((r) => selected.has(r.id));
+    let realized = 0;
+    let proceeds = 0;
+    for (const r of rowsSel) {
+      const c = computeRow(r);
+      realized += c.realized;
+      proceeds += c.proceeds;
+    }
+    return { n: rowsSel.length, realized, proceeds, rows: rowsSel };
+  }, [shown, selected]);
+
+  /** Discard every selected sale record (shares are not restored). */
+  const discardSelected = useCallback(async () => {
+    const targets = selStats.rows;
+    if (targets.length === 0) return;
+    if (
+      !window.confirm(
+        `Permanently discard ${targets.length} sale record${
+          targets.length === 1 ? "" : "s"
+        }?\n\nShares will NOT be returned to your portfolio.`
+      )
+    )
+      return;
+    const ids = new Set(targets.map((r) => r.id));
+    await keepScroll(async () => {
+      setRows((prev) => prev.filter((r) => !ids.has(r.id)));
+      clearSelection();
+      setNote(`Discarded ${targets.length} record(s)`);
+      await Promise.all(
+        targets.map((r) =>
+          fetch(`/api/sales/${r.id}`, { method: "DELETE" }).catch(() => null)
+        )
       );
-      void persist(id, key, value);
-      return null;
     });
-  }, [persist, setRows]);
+  }, [selStats, setRows, clearSelection, keepScroll]);
 
   /** Open the return dialog for a sale row. */
   const returnToPortfolio = useCallback(
@@ -566,7 +573,7 @@ export default function SoldSection({
   );
 
   const totalWidth =
-    ROW_NUM_W + cols.reduce((a, c) => a + c.width, 0) + ACTION_W;
+    ROW_NUM_W + cols.reduce((a, c) => a + c.width, 0);
 
   /* ----- Render ----- */
 
@@ -588,7 +595,7 @@ export default function SoldSection({
         >
           {collapsed ? "▶" : "▼"}
         </button>
-        <span className="font-bold">💰 Sold Shares</span>
+        <span className="font-bold">💤 Inactive Shares</span>
         <span className="rounded bg-white/20 px-1.5 font-semibold">{totals.n}</span>
 
         {totals.n > 0 && (
@@ -607,6 +614,34 @@ export default function SoldSection({
               {totals.n})
             </span>
           </>
+        )}
+
+        {selStats.n > 0 && (
+          <span className="ml-2 flex items-center gap-1.5 rounded bg-white/20 px-1.5 py-px">
+            <b>{selStats.n} selected</b>
+            <span className="text-white/70">·</span>
+            <span
+              className={`font-bold tabular-nums ${
+                selStats.realized >= 0 ? "text-emerald-200" : "text-rose-200"
+              }`}
+            >
+              {fmtMoney(selStats.realized, ccy)}
+            </span>
+            <button
+              onClick={() => void discardSelected()}
+              className="rounded border border-white/40 px-1 font-semibold hover:bg-red-500/40"
+              title="Discard selected records (shares are not restored)"
+            >
+              🗑 Discard
+            </button>
+            <button
+              onClick={clearSelection}
+              className="rounded px-1 font-semibold hover:bg-white/25"
+              title="Clear selection"
+            >
+              ✕
+            </button>
+          </span>
         )}
 
         {/* Realized gain / loss filter */}
@@ -661,8 +696,8 @@ export default function SoldSection({
         <>
           {rows.length === 0 ? (
             <div className="bg-white px-3 py-3 text-[12px] italic text-slate-400">
-              No sold positions yet. Select a holding above and click 💰 Sell to
-              close it — the record appears here.
+              No inactive positions yet. Select a holding above and click 💰 Sell
+              to close it — the record appears here.
             </div>
           ) : (
             <>
@@ -672,6 +707,7 @@ export default function SoldSection({
                   className="sticky left-0 z-10 border-r border-[#c6c6c6] bg-[#efece6]"
                   style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W }}
                 />
+
                 {cols.map((col, ci) => {
                   const sorted = sortBy?.key === col.key;
                   const isDrag = dragCol === col.key;
@@ -735,12 +771,7 @@ export default function SoldSection({
                     </div>
                   );
                 })}
-                <div
-                  className="flex items-center justify-center text-[10.5px] font-semibold text-slate-600"
-                  style={{ width: ACTION_W, minWidth: ACTION_W }}
-                >
-                  Actions
-                </div>
+
               </div>
 
               {/* Rows */}
@@ -752,17 +783,26 @@ export default function SoldSection({
                 const lt = d !== null && d >= LONG_TERM_DAYS;
                 const profit = c.realized >= 0;
                 const bg = ri % 2 === 1 ? "bg-[#fbfaf8]" : "bg-white";
+                const isSel = selected.has(row.id);
                 return (
-                  <div key={row.id} className={`group flex border-b border-[#e8e6e2] ${bg}`}>
+                  <div
+                    key={row.id}
+                    onClick={(e) => toggleRow(row.id, ri, e)}
+                    className={`group flex cursor-pointer border-b border-[#e8e6e2] ${
+                      isSel ? "bg-[#fdf0d5]" : bg
+                    } hover:bg-[#fdf6ea]`}
+                  >
                     <div
-                      className="sticky left-0 z-10 flex items-center justify-center border-r border-[#c6c6c6] bg-[#efece6] text-[10px] font-semibold text-slate-500"
+                      className={`sticky left-0 z-10 flex items-center justify-center border-r border-[#c6c6c6] text-[10px] font-semibold ${
+                        isSel
+                          ? "bg-[#f0e0c0] text-[#6b4500]"
+                          : "bg-[#efece6] text-slate-500"
+                      }`}
                       style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W }}
                     >
-                      S{ri + 1}
+                      {ri + 1}
                     </div>
                     {cols.map((col, ci) => {
-                      const isEd =
-                        editing && editing.id === row.id && editing.key === col.key;
                       const text = displayValue(row, col.key);
                       let cls = "text-slate-700";
                       if (col.key === "realized" || col.key === "realizedPct")
@@ -771,102 +811,71 @@ export default function SoldSection({
                           : "text-red-600 font-semibold";
                       else if (col.key === "symbol") cls = "font-semibold text-[#6b4500]";
                       const frozen = ci === 0;
+                      const cellBg = isSel ? "bg-[#fdf0d5]" : bg;
                       return (
                         <div
                           key={col.key}
-                          onDoubleClick={() =>
-                            col.editable &&
-                            setEditing({
-                              id: row.id,
-                              key: col.key,
-                              value: rawEditValue(row, col.key),
-                            })
-                          }
-                          className={`flex items-center px-1.5 text-[11.5px] tabular-nums ${
+                          className={`flex select-none items-center px-1.5 text-[11.5px] tabular-nums ${
                             frozen
-                              ? `sticky z-10 border-r-2 border-[#b8ab8e] ${bg}`
-                              : "relative border-r border-[#e8e6e2]"
+                              ? `sticky z-10 border-r-2 border-[#b8ab8e] ${cellBg}`
+                              : "border-r border-[#e8e6e2]"
                           } ${col.align === "right" ? "justify-end" : "justify-start"} ${cls} ${
-                            !frozen && !col.editable ? "bg-[#faf8f4]" : ""
+                            !frozen && !col.editable && !isSel ? "bg-[#faf8f4]" : ""
                           }`}
                           style={{
                             width: col.width,
                             minWidth: col.width,
                             height: 24,
-                            cursor: col.editable ? "cell" : "default",
                             ...(frozen ? { left: ROW_NUM_W } : {}),
                           }}
                         >
-                          {isEd ? (
-                            <input
-                              autoFocus
-                              value={editing.value}
-                              onChange={(e) =>
-                                setEditing((ed) =>
-                                  ed ? { ...ed, value: e.target.value } : ed
-                                )
-                              }
-                              onBlur={commit}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") commit();
-                                else if (e.key === "Escape") setEditing(null);
-                              }}
-                              placeholder={
-                                col.key.endsWith("Date") ? "YYYY-MM-DD" : ""
-                              }
-                              className={`absolute inset-0 h-full w-full border-2 border-[#8a5a00] bg-white px-1 outline-none ${
-                                col.align === "right" ? "text-right" : "text-left"
+                          <span className="truncate">{text}</span>
+                          {col.key === "symbol" && exch && (
+                            <span className="ml-1 shrink-0 rounded bg-orange-100 px-1 text-[9px] font-bold leading-4 text-orange-700">
+                              {exch}
+                            </span>
+                          )}
+                          {/* Row actions live inside the frozen Symbol cell */}
+                          {col.key === "symbol" && (
+                            <span
+                              onClick={(e) => e.stopPropagation()}
+                              className="ml-auto flex shrink-0 items-center gap-1 pl-1"
+                            >
+                              <button
+                                onClick={() => returnToPortfolio(row)}
+                                title="Return shares to this portfolio (full or partial)"
+                                className="rounded border border-[#217346] bg-[#eaf5ef] px-1 text-[9px] font-semibold leading-4 text-[#0f5132] hover:bg-[#d9ede2]"
+                              >
+                                ↩
+                              </button>
+                              <button
+                                onClick={() => discard(row)}
+                                title="Discard this record without restoring shares"
+                                className="rounded border border-slate-300 px-1 text-[9px] leading-4 text-slate-500 hover:border-red-400 hover:bg-red-50 hover:text-red-600"
+                              >
+                                🗑
+                              </button>
+                            </span>
+                          )}
+                          {col.key === "held" && d !== null && (
+                            <span
+                              className={`ml-1 shrink-0 rounded px-1 text-[9px] font-bold leading-4 ${
+                                lt
+                                  ? "bg-[#217346] text-white"
+                                  : "bg-slate-200 text-slate-600"
                               }`}
-                            />
-                          ) : (
-                            <>
-                              <span className="truncate">{text}</span>
-                              {col.key === "symbol" && exch && (
-                                <span className="ml-1 shrink-0 rounded bg-orange-100 px-1 text-[9px] font-bold leading-4 text-orange-700">
-                                  {exch}
-                                </span>
-                              )}
-                              {col.key === "held" && d !== null && (
-                                <span
-                                  className={`ml-1 shrink-0 rounded px-1 text-[9px] font-bold leading-4 ${
-                                    lt
-                                      ? "bg-[#217346] text-white"
-                                      : "bg-slate-200 text-slate-600"
-                                  }`}
-                                  title={
-                                    lt
-                                      ? `Long-term: held ${d} days`
-                                      : `Short-term: held ${d} days`
-                                  }
-                                >
-                                  {lt ? "LT" : "ST"}
-                                </span>
-                              )}
-                            </>
+                              title={
+                                lt
+                                  ? `Long-term: held ${d} days`
+                                  : `Short-term: held ${d} days`
+                              }
+                            >
+                              {lt ? "LT" : "ST"}
+                            </span>
                           )}
                         </div>
                       );
                     })}
-                    {/* Row actions */}
-                    <div
-                      className="flex items-center justify-center gap-1"
-                      style={{ width: ACTION_W, minWidth: ACTION_W, height: 24 }}
-                    >
-                      <button
-                        onClick={() => returnToPortfolio(row)}
-                        title="Return shares to this portfolio (full or partial)"
-                        className="rounded border border-[#217346] bg-[#eaf5ef] px-1 text-[10px] font-semibold text-[#0f5132] hover:bg-[#d9ede2]"
-                      >
-                        ↩ Return
-                      </button>
-                      <button
-                        onClick={() => discard(row)}
-                        title="Discard this record without restoring shares"
-                        className="rounded border border-slate-300 px-1 text-[10px] text-slate-500 hover:border-red-400 hover:bg-red-50 hover:text-red-600"
-                      >
-                        🗑
-                      </button>
-                    </div>
                   </div>
                 );
               })}
@@ -879,6 +888,7 @@ export default function SoldSection({
                 >
                   Σ
                 </div>
+
                 {cols.map((col, ci) => {
                   let text = "";
                   let cls = "text-[#6b4500]";
@@ -917,7 +927,7 @@ export default function SoldSection({
                     </div>
                   );
                 })}
-                <div style={{ width: ACTION_W, minWidth: ACTION_W }} />
+
               </div>
             </>
           )}

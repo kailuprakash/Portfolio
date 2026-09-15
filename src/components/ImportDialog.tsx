@@ -159,9 +159,9 @@ export default function ImportDialog({
               <div className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600">
                 <b>Expected columns</b> (names are matched loosely):
                 <br />
-                Holdings — <i>Symbol, Company, Qty, Buy Price, Buy Date, Notes</i>
+                Active — <i>Symbol, Company, Qty, Buy Price, Buy Date, Notes</i>
                 <br />
-                Sold — same, plus <i>Sell Price</i> and <i>Sell Date</i>
+                Inactive — same, plus <i>Sell Price</i> and <i>Sell Date</i>
               </div>
             </>
           ) : (
@@ -180,7 +180,7 @@ export default function ImportDialog({
               <div className="mb-3 grid grid-cols-2 gap-2">
                 <div className="rounded-lg border border-slate-200 px-3 py-2">
                   <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    📈 Holdings
+                    📈 Active Shares
                   </div>
                   <div className="text-xl font-bold text-[#217346]">
                     {parsed.holdings.length}
@@ -188,7 +188,7 @@ export default function ImportDialog({
                 </div>
                 <div className="rounded-lg border border-slate-200 px-3 py-2">
                   <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                    💰 Sold Shares
+                    💤 Inactive Shares
                   </div>
                   <div className="text-xl font-bold text-[#8a5a00]">
                     {parsed.sales.length}

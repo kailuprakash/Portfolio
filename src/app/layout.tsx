@@ -3,9 +3,9 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "My Portfolio.xlsx — Live Portfolio Spreadsheet",
+  title: "My Portfolio — Active & Inactive Shares",
   description:
-    "Excel-style portfolio manager with live market prices, gain/loss tracking, and CSV export.",
+    "Excel-style portfolio manager for US and Indian markets with live prices, active and inactive share tracking.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
