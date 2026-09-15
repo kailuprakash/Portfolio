@@ -2,7 +2,7 @@
 
 import { createContext, useContext, type ReactNode } from "react";
 
-export type WorkbookSheet = "us" | "india" | "sold";
+export type WorkbookSheet = "us" | "india";
 
 export type PortfolioMarket = "US" | "INDIA";
 

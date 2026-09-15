@@ -12,6 +12,8 @@ import ExportWorkbookButton from "@/components/ExportWorkbookButton";
 import ImportWorkbookButton, {
   WORKBOOK_IMPORTED_EVENT,
 } from "@/components/ImportWorkbookButton";
+import PortfolioSoldSection from "@/components/PortfolioSoldSection";
+import { PORTFOLIO_DATA_CHANGED_EVENT } from "@/lib/portfolio-events";
 
 /* ---------- Types ---------- */
 
@@ -450,7 +452,7 @@ export default function PortfolioSheet() {
   }, [refreshQuotes]);
 
   useEffect(() => {
-    const reloadAfterImport = async () => {
+    const reloadPortfolio = async () => {
       try {
         const response = await fetch("/api/holdings", { cache: "no-store" });
         if (!response.ok) throw new Error("Failed");
@@ -466,16 +468,19 @@ export default function PortfolioSheet() {
         );
         if (symbols.length) await refreshQuotes(symbols);
         setStatus(
-          `Workbook imported and ${portfolioMarket === "INDIA" ? "India" : "US"} Portfolio refreshed`
+          `${portfolioMarket === "INDIA" ? "India" : "US"} Portfolio refreshed`
         );
       } catch {
-        setStatus("Workbook imported; refresh the page to reload Portfolio");
+        setStatus("Refresh the page to reload the Portfolio");
       }
     };
-    window.addEventListener(WORKBOOK_IMPORTED_EVENT, reloadAfterImport);
-    return () =>
-      window.removeEventListener(WORKBOOK_IMPORTED_EVENT, reloadAfterImport);
-  }, [refreshQuotes]);
+    window.addEventListener(WORKBOOK_IMPORTED_EVENT, reloadPortfolio);
+    window.addEventListener(PORTFOLIO_DATA_CHANGED_EVENT, reloadPortfolio);
+    return () => {
+      window.removeEventListener(WORKBOOK_IMPORTED_EVENT, reloadPortfolio);
+      window.removeEventListener(PORTFOLIO_DATA_CHANGED_EVENT, reloadPortfolio);
+    };
+  }, [portfolioMarket, refreshQuotes]);
 
   // Auto-refresh prices every 60 seconds.
   useEffect(() => {
@@ -785,9 +790,10 @@ export default function PortfolioSheet() {
       setSaleDraft(null);
       setStatus(
         result.remainingQuantity <= 0
-          ? `${selRow.symbol} sold and moved to Sold Shares`
+          ? `${selRow.symbol} sold and added below in Sold Shares`
           : `${fmtQty(quantity)} ${selRow.symbol} sold; ${fmtQty(result.remainingQuantity)} remain`
       );
+      window.dispatchEvent(new Event(PORTFOLIO_DATA_CHANGED_EVENT));
     } catch {
       setSaleError("Could not record the sale. Check your connection.");
     } finally {
@@ -951,7 +957,7 @@ export default function PortfolioSheet() {
           onClick={openSaleDialog}
           disabled={!selRow || !selRow.symbol.trim()}
           className="rounded border border-[#217346] bg-[#217346] px-2 py-1 font-semibold text-white hover:bg-[#185b38] disabled:border-slate-300 disabled:bg-slate-300"
-          title="Record a full or partial sale and move it to Sold Shares"
+          title="Record a full or partial sale in the Sold Shares table below"
         >
           ↗ Record Sale
         </button>
@@ -1322,7 +1328,7 @@ export default function PortfolioSheet() {
 
           {/* One native-currency total for this independent portfolio */}
           {!loading && visibleRows.length > 0 && (
-            <div className="sticky bottom-0 z-20 flex border-t-2 border-[#217346] bg-[#d9ede2] font-semibold">
+            <div className="flex border-t-2 border-[#217346] bg-[#d9ede2] font-semibold">
               <div
                 className="sticky left-0 z-30 flex items-center justify-center border-r border-[#c6c6c6] bg-[#cde5d8] text-[10px] text-[#0f5132]"
                 style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W, height: 28 }}
@@ -1381,6 +1387,7 @@ export default function PortfolioSheet() {
             </div>
           )}
         </div>
+        <PortfolioSoldSection />
       </div>
 
       {/* Status bar */}
@@ -1411,12 +1418,6 @@ export default function PortfolioSheet() {
           >
             🇮🇳 India Portfolio
           </button>
-          <button
-            onClick={() => openSheet("sold")}
-            className="rounded-t bg-white/15 px-4 py-1 hover:bg-white/25"
-          >
-            Sold Shares
-          </button>
         </div>
         <span>
           {visibleRows.length} holding{visibleRows.length === 1 ? "" : "s"}
@@ -1438,7 +1439,7 @@ export default function PortfolioSheet() {
               <div>
                 <div className="text-base font-semibold">Record Sale — {selRow.symbol}</div>
                 <div className="text-[11px] text-emerald-100">
-                  This creates a record in the Sold Shares tab
+                  This creates a record in the Sold Shares table below
                 </div>
               </div>
               <button

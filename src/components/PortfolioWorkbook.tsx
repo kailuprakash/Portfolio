@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import PortfolioSheet from "@/components/PortfolioSheet";
-import SoldSharesSheet from "@/components/SoldSharesSheet";
 import {
   WorkbookNavigationProvider,
   type WorkbookSheet,
@@ -14,7 +13,7 @@ export default function PortfolioWorkbook() {
   return (
     <WorkbookNavigationProvider currentSheet={sheet} openSheet={setSheet}>
       <main className="h-dvh overflow-hidden">
-        {sheet === "sold" ? <SoldSharesSheet /> : <PortfolioSheet />}
+        <PortfolioSheet />
       </main>
     </WorkbookNavigationProvider>
   );
