@@ -246,6 +246,7 @@ export default function PortfolioSoldSection() {
 
   return (
     <section
+      data-sold-shares-section
       className="mt-4 border-t-4 border-[#217346] bg-white"
       style={{ width: 1630, minWidth: 1630 }}
     >

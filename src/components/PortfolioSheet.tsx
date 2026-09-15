@@ -100,6 +100,18 @@ type ColDef = {
   numeric?: boolean;
 };
 
+type FieldSettings = {
+  hiddenColumns: ColKey[];
+  columnLabels: Partial<Record<ColKey, string>>;
+};
+
+type FieldSettingsByMarket = Record<"US" | "INDIA", FieldSettings>;
+
+const DEFAULT_FIELD_SETTINGS: FieldSettings = {
+  hiddenColumns: [],
+  columnLabels: {},
+};
+
 const COLS: ColDef[] = [
   { key: "symbol", letter: "A", label: "Symbol", width: 96, editable: true, align: "left" },
   { key: "name", letter: "B", label: "Company / Asset", width: 190, editable: true, align: "left" },
@@ -334,6 +346,25 @@ export default function PortfolioSheet() {
     INDIA: { ...DEFAULT_PERFORMANCE_FILTERS },
   });
   const activeFilters = performanceFilters[portfolioMarket];
+  const [fieldSettings, setFieldSettings] = useState<FieldSettingsByMarket>({
+    US: { ...DEFAULT_FIELD_SETTINGS },
+    INDIA: { ...DEFAULT_FIELD_SETTINGS },
+  });
+  const [fieldDraft, setFieldDraft] = useState<FieldSettings | null>(null);
+  const [savingFields, setSavingFields] = useState(false);
+  const activeFieldSettings = fieldSettings[portfolioMarket];
+  const activeCols = useMemo(
+    () =>
+      COLS.filter(
+        (column) =>
+          column.key === "symbol" ||
+          !activeFieldSettings.hiddenColumns.includes(column.key)
+      ).map((column) => ({
+        ...column,
+        label: activeFieldSettings.columnLabels[column.key] || column.label,
+      })),
+    [activeFieldSettings]
+  );
   const [saleDraft, setSaleDraft] = useState<SaleDraft | null>(null);
   const [recordingSale, setRecordingSale] = useState(false);
   const [saleError, setSaleError] = useState("");
@@ -377,17 +408,65 @@ export default function PortfolioSheet() {
 
   const visibleRef = useRef<HoldingRow[]>(visibleRows);
   visibleRef.current = visibleRows;
+  const activeColsRef = useRef<ColDef[]>(activeCols);
+  activeColsRef.current = activeCols;
 
   useEffect(() => {
     setEditing(null);
+    setFieldDraft(null);
     setSel((selection) => ({
       r: Math.max(
         0,
         Math.min(selection.r, Math.max(0, visibleRows.length - 1))
       ),
-      c: selection.c,
+      c: Math.max(0, Math.min(selection.c, activeCols.length - 1)),
     }));
-  }, [portfolioMarket, visibleRows.length]);
+  }, [portfolioMarket, visibleRows.length, activeCols.length]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch(
+          `/api/portfolio-settings/${portfolioMarket}`,
+          { cache: "no-store" }
+        );
+        if (!response.ok) return;
+        const data = await response.json();
+        if (cancelled) return;
+        const validKeys = new Set(COLS.map((column) => column.key));
+        const hiddenColumns = Array.isArray(data.hiddenColumns)
+          ? data.hiddenColumns.filter(
+              (key: unknown): key is ColKey =>
+                typeof key === "string" &&
+                key !== "symbol" &&
+                validKeys.has(key as ColKey)
+            )
+          : [];
+        const columnLabels: Partial<Record<ColKey, string>> = {};
+        if (data.columnLabels && typeof data.columnLabels === "object") {
+          for (const [key, label] of Object.entries(data.columnLabels)) {
+            if (
+              validKeys.has(key as ColKey) &&
+              typeof label === "string" &&
+              label.trim()
+            ) {
+              columnLabels[key as ColKey] = label.trim();
+            }
+          }
+        }
+        setFieldSettings((current) => ({
+          ...current,
+          [portfolioMarket]: { hiddenColumns, columnLabels },
+        }));
+      } catch {
+        // Keep the default field layout if settings cannot be loaded.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [portfolioMarket]);
 
   /* ----- Data loading ----- */
 
@@ -520,7 +599,7 @@ export default function PortfolioSheet() {
     (move: "down" | "up" | "right" | "left" | "stay" = "stay") => {
       setEditing((ed) => {
         if (!ed) return null;
-        const col = COLS[ed.c];
+        const col = activeColsRef.current[ed.c];
         const row = visibleRef.current[ed.r];
         if (row && col.editable) {
           const value = ed.value;
@@ -549,7 +628,7 @@ export default function PortfolioSheet() {
       });
       setSel((s) => {
         const maxR = visibleRef.current.length - 1;
-        const maxC = COLS.length - 1;
+        const maxC = activeColsRef.current.length - 1;
         let { r, c } = s;
         if (move === "down") r = Math.min(maxR, r + 1);
         if (move === "up") r = Math.max(0, r - 1);
@@ -607,7 +686,7 @@ export default function PortfolioSheet() {
 
   const startEditing = useCallback(
     (r: number, c: number, initial?: string) => {
-      const col = COLS[c];
+      const col = activeColsRef.current[c];
       const row = visibleRef.current[r];
       if (!col?.editable || !row) return;
       setEditing({
@@ -623,7 +702,7 @@ export default function PortfolioSheet() {
     (e: React.KeyboardEvent) => {
       if (editing) return; // input handles its own keys
       const maxR = visibleRows.length - 1;
-      const maxC = COLS.length - 1;
+      const maxC = activeColsRef.current.length - 1;
       const { r, c } = sel;
 
       if (e.key === "ArrowDown") { e.preventDefault(); setSel({ r: Math.min(maxR, r + 1), c }); }
@@ -639,7 +718,7 @@ export default function PortfolioSheet() {
         startEditing(r, c);
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
-        const col = COLS[c];
+        const col = activeColsRef.current[c];
         const row = visibleRows[r];
         if (col.editable && row) {
           setEditing({ r, c, value: "" });
@@ -712,7 +791,7 @@ export default function PortfolioSheet() {
     };
   }, [visibleRows, quotes]);
 
-  const selCol = COLS[sel.c];
+  const selCol = activeCols[sel.c] ?? activeCols[0];
   const selRow = visibleRows[sel.r];
   const selQuote = selRow ? quotes[quoteSymbolFor(selRow)] : undefined;
   const formulaBarValue = selRow
@@ -801,7 +880,74 @@ export default function PortfolioSheet() {
     }
   };
 
-  const totalWidth = ROW_NUM_W + COLS.reduce((a, c) => a + c.width, 0);
+  const openFieldCustomizer = () => {
+    setFieldDraft({
+      hiddenColumns: [...activeFieldSettings.hiddenColumns],
+      columnLabels: { ...activeFieldSettings.columnLabels },
+    });
+  };
+
+  const saveFieldCustomizer = async () => {
+    if (!fieldDraft) return;
+    setSavingFields(true);
+    try {
+      const response = await fetch(
+        `/api/portfolio-settings/${portfolioMarket}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(fieldDraft),
+        }
+      );
+      if (!response.ok) throw new Error("Failed to save field settings");
+      const saved = await response.json();
+      const nextSettings: FieldSettings = {
+        hiddenColumns: (saved.hiddenColumns ?? []) as ColKey[],
+        columnLabels: saved.columnLabels ?? {},
+      };
+      setFieldSettings((current) => ({
+        ...current,
+        [portfolioMarket]: nextSettings,
+      }));
+      setFieldDraft(null);
+      setStatus(
+        `${portfolioMarket === "INDIA" ? "India" : "US"} fields saved`
+      );
+    } catch {
+      setStatus("Could not save field settings");
+    } finally {
+      setSavingFields(false);
+    }
+  };
+
+  const resetFieldCustomizer = async () => {
+    setSavingFields(true);
+    try {
+      const response = await fetch(
+        `/api/portfolio-settings/${portfolioMarket}`,
+        { method: "DELETE" }
+      );
+      if (!response.ok) throw new Error("Failed to reset field settings");
+      setFieldSettings((current) => ({
+        ...current,
+        [portfolioMarket]: {
+          hiddenColumns: [],
+          columnLabels: {},
+        },
+      }));
+      setFieldDraft({ hiddenColumns: [], columnLabels: {} });
+      setStatus(
+        `${portfolioMarket === "INDIA" ? "India" : "US"} fields reset`
+      );
+    } catch {
+      setStatus("Could not reset field settings");
+    } finally {
+      setSavingFields(false);
+    }
+  };
+
+  const totalWidth =
+    ROW_NUM_W + activeCols.reduce((total, column) => total + column.width, 0);
 
   /* ----- Render ----- */
 
@@ -954,6 +1100,14 @@ export default function PortfolioSheet() {
           ✕ Delete Row
         </button>
         <button
+          type="button"
+          onClick={openFieldCustomizer}
+          className="rounded border border-[#c8c8c8] bg-white px-2 py-1 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title={`Customize ${portfolioMarket === "INDIA" ? "India" : "US"} Portfolio fields`}
+        >
+          ⚙ Fields
+        </button>
+        <button
           onClick={openSaleDialog}
           disabled={!selRow || !selRow.symbol.trim()}
           className="rounded border border-[#217346] bg-[#217346] px-2 py-1 font-semibold text-white hover:bg-[#185b38] disabled:border-slate-300 disabled:bg-slate-300"
@@ -1072,7 +1226,20 @@ export default function PortfolioSheet() {
       </div>
 
       {/* Grid */}
-      <div className="flex-1 overflow-auto bg-white" onMouseDown={() => gridRef.current?.focus()}>
+      <div
+        className="flex-1 overflow-auto bg-white"
+        onMouseDown={(event) => {
+          // The embedded Sold Shares table is an independent interactive
+          // region. Do not steal its focus for spreadsheet keyboard controls.
+          if (
+            event.target instanceof Element &&
+            event.target.closest("[data-sold-shares-section]")
+          ) {
+            return;
+          }
+          gridRef.current?.focus();
+        }}
+      >
         <div
           ref={gridRef}
           tabIndex={0}
@@ -1086,7 +1253,7 @@ export default function PortfolioSheet() {
               className="sticky left-0 z-30 border-r border-[#c6c6c6] bg-[#e6e6e6]"
               style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W }}
             />
-            {COLS.map((col, ci) => (
+            {activeCols.map((col, ci) => (
               <div
                 key={col.key}
                 className={`flex flex-col items-center justify-center border-r py-0.5 ${
@@ -1193,7 +1360,7 @@ export default function PortfolioSheet() {
                   >
                     {ri + 1}
                   </div>
-                  {COLS.map((col, ci) => {
+                  {activeCols.map((col, ci) => {
                     const isSel = sel.r === ri && sel.c === ci;
                     const isEditing = editing && editing.r === ri && editing.c === ci;
                     let text = displayValue(row, q, col.key);
@@ -1335,7 +1502,7 @@ export default function PortfolioSheet() {
               >
                 Σ
               </div>
-              {COLS.map((col, ci) => {
+              {activeCols.map((col, ci) => {
                 let text = "";
                 let cls = "text-[#0f5132]";
                 if (col.key === "symbol") text = "TOTAL";
@@ -1423,6 +1590,175 @@ export default function PortfolioSheet() {
           {visibleRows.length} holding{visibleRows.length === 1 ? "" : "s"}
         </span>
       </div>
+
+      {fieldDraft && (
+        <div
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Customize portfolio fields"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !savingFields) {
+              setFieldDraft(null);
+            }
+          }}
+        >
+          <div className="flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-white shadow-2xl">
+            <div
+              className={`flex items-center px-5 py-3 text-white ${
+                portfolioMarket === "INDIA" ? "bg-[#a34f12]" : "bg-[#17447d]"
+              }`}
+            >
+              <div>
+                <h2 className="text-base font-semibold">
+                  Customize {portfolioMarket === "INDIA" ? "India" : "US"} Portfolio Fields
+                </h2>
+                <p className="text-[10px] text-white/75">
+                  This layout applies only to this portfolio table
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFieldDraft(null)}
+                disabled={savingFields}
+                className="ml-auto rounded px-2 text-xl hover:bg-white/10 disabled:opacity-50"
+                aria-label="Close field customizer"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="overflow-y-auto p-4">
+              <div className="mb-3 grid grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)] gap-2 px-2 text-[9px] font-bold uppercase tracking-wide text-slate-500">
+                <span>Visible</span>
+                <span>Default field</span>
+                <span>Custom heading</span>
+              </div>
+              <div className="space-y-1">
+                {COLS.map((column) => {
+                  const visible =
+                    column.key === "symbol" ||
+                    !fieldDraft.hiddenColumns.includes(column.key);
+                  return (
+                    <div
+                      key={column.key}
+                      className={`grid grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-2 rounded-lg border px-2 py-1.5 ${
+                        visible
+                          ? "border-emerald-100 bg-emerald-50/40"
+                          : "border-slate-200 bg-slate-50 opacity-70"
+                      }`}
+                    >
+                      <label className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-600">
+                        <input
+                          type="checkbox"
+                          checked={visible}
+                          disabled={column.key === "symbol"}
+                          onChange={(event) =>
+                            setFieldDraft((draft) => {
+                              if (!draft) return draft;
+                              return {
+                                ...draft,
+                                hiddenColumns: event.target.checked
+                                  ? draft.hiddenColumns.filter(
+                                      (key) => key !== column.key
+                                    )
+                                  : Array.from(
+                                      new Set([
+                                        ...draft.hiddenColumns,
+                                        column.key,
+                                      ])
+                                    ),
+                              };
+                            })
+                          }
+                          className="accent-[#217346]"
+                        />
+                        {column.key === "symbol" ? "Required" : "Show"}
+                      </label>
+                      <div>
+                        <div className="text-xs font-semibold text-slate-700">
+                          {column.label}
+                        </div>
+                        <div className="text-[9px] text-slate-400">
+                          Column {column.letter} · {column.editable ? "editable" : "calculated"}
+                        </div>
+                      </div>
+                      <div className="flex min-w-0 items-center gap-1">
+                        <input
+                          value={fieldDraft.columnLabels[column.key] ?? ""}
+                          onChange={(event) =>
+                            setFieldDraft((draft) =>
+                              draft
+                                ? {
+                                    ...draft,
+                                    columnLabels: {
+                                      ...draft.columnLabels,
+                                      [column.key]: event.target.value,
+                                    },
+                                  }
+                                : draft
+                            )
+                          }
+                          maxLength={30}
+                          placeholder={column.label}
+                          className="h-8 min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 text-xs outline-none focus:border-[#217346]"
+                        />
+                        {fieldDraft.columnLabels[column.key] && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFieldDraft((draft) => {
+                                if (!draft) return draft;
+                                const labels = { ...draft.columnLabels };
+                                delete labels[column.key];
+                                return { ...draft, columnLabels: labels };
+                              })
+                            }
+                            className="h-8 rounded px-2 text-xs text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                            title="Use default heading"
+                          >
+                            ↺
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3">
+              <span className="text-[10px] text-slate-500">
+                {COLS.length - fieldDraft.hiddenColumns.length} of {COLS.length} fields visible
+              </span>
+              <button
+                type="button"
+                onClick={resetFieldCustomizer}
+                disabled={savingFields}
+                className="ml-auto rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Reset {portfolioMarket === "INDIA" ? "India" : "US"} Fields
+              </button>
+              <button
+                type="button"
+                onClick={() => setFieldDraft(null)}
+                disabled={savingFields}
+                className="rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={saveFieldCustomizer}
+                disabled={savingFields}
+                className="rounded bg-[#217346] px-4 py-2 text-xs font-semibold text-white hover:bg-[#185b38] disabled:opacity-50"
+              >
+                {savingFields ? "Saving…" : "Save Field Layout"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {saleDraft && selRow && (
         <div
