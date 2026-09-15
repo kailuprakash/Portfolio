@@ -13,6 +13,10 @@ import type { SheetData } from "@/lib/export";
 import ColumnSettings from "./ColumnSettings";
 import SellDialog, { type SellResult } from "./SellDialog";
 import SymbolInput from "./SymbolInput";
+import DateInput, {
+  formatDateDisplay,
+  parseDateInput,
+} from "./DateInput";
 import {
   BUILTIN_META,
   colLetter,
@@ -237,7 +241,7 @@ function displayValue(row: HoldingRow, quote: Quote | undefined, key: ColKey): s
     case "buyPrice":
       return row.symbol || num(row.buyPrice) !== 0 ? fmtMoney(c.buy, ccy) : "";
     case "buyDate":
-      return row.buyDate ?? "";
+      return formatDateDisplay(row.buyDate);
     case "held": {
       const d = daysHeld(row.buyDate);
       if (d === null) return "";
@@ -854,7 +858,7 @@ export default function PortfolioSheet({
       else if (key === "name") payload.name = value;
       else if (key === "quantity") payload.quantity = num(value);
       else if (key === "buyPrice") payload.buyPrice = num(value);
-      else if (key === "buyDate") payload.buyDate = value.trim() || null;
+      else if (key === "buyDate") payload.buyDate = parseDateInput(value);
       else if (key === "notes") payload.notes = value;
       else return;
 
@@ -902,7 +906,7 @@ export default function PortfolioSheet({
               else if (key === "name") updated.name = value;
               else if (key === "quantity") updated.quantity = String(num(value));
               else if (key === "buyPrice") updated.buyPrice = String(num(value));
-              else if (key === "buyDate") updated.buyDate = value.trim() || null;
+              else if (key === "buyDate") updated.buyDate = parseDateInput(value);
               else if (key === "notes") updated.notes = value;
               return updated;
             })
@@ -2157,7 +2161,9 @@ export default function PortfolioSheet({
                               : "bg-emerald-100/70"
                             : ""
                         } ${
-                          isEditing && col.key === "symbol" ? "z-40" : ""
+                          isEditing && (col.key === "symbol" || col.key === "buyDate")
+                            ? "z-40"
+                            : ""
                         } ${
                           isSel
                             ? `${frozen ? "z-20" : "z-[5]"} outline outline-2 -outline-offset-1 ${
@@ -2184,6 +2190,21 @@ export default function PortfolioSheet({
                             onCommit={(move, picked) =>
                               commitEdit(move, picked?.name)
                             }
+                            onCancel={() => {
+                              setEditing(null);
+                              gridRef.current?.focus({ preventScroll: true });
+                            }}
+                          />
+                        ) : isEditing && col.key === "buyDate" ? (
+                          <DateInput
+                            value={editing.value}
+                            accent={
+                              isIndia ? "border-[#b45309]" : "border-[#217346]"
+                            }
+                            onChange={(v) =>
+                              setEditing((ed) => (ed ? { ...ed, value: v } : ed))
+                            }
+                            onCommit={(move) => commitEdit(move)}
                             onCancel={() => {
                               setEditing(null);
                               gridRef.current?.focus({ preventScroll: true });

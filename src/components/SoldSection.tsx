@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SheetData } from "@/lib/export";
+import { formatDateDisplay } from "./DateInput";
 import ReturnDialog, {
   type ReturnRequest,
   type ReturnResult,
@@ -164,9 +165,9 @@ function displayValue(row: SaleRow, key: ColKey): string {
     case "sellPrice":
       return fmtMoney(c.sell, ccy);
     case "buyDate":
-      return row.buyDate ?? "";
+      return formatDateDisplay(row.buyDate);
     case "sellDate":
-      return row.sellDate ?? "";
+      return formatDateDisplay(row.sellDate);
     case "held": {
       const d = heldDays(row);
       return d === null ? "" : d >= 365 ? `${(d / 365).toFixed(1)} yr` : `${d} d`;
