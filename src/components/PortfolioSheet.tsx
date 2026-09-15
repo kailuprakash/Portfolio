@@ -1,31 +1,37 @@
 "use client";
 
 import {
+  ReactNode,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { useWorkbookNavigation } from "@/components/WorkbookNavigation";
-import ExportWorkbookButton from "@/components/ExportWorkbookButton";
-import ImportWorkbookButton, {
-  WORKBOOK_IMPORTED_EVENT,
-} from "@/components/ImportWorkbookButton";
-import PortfolioSoldSection from "@/components/PortfolioSoldSection";
-import { PORTFOLIO_DATA_CHANGED_EVENT } from "@/lib/portfolio-events";
+import type { SaleRow as SoldRecord } from "./SoldSection";
+import type { ExportFormat, SheetData } from "@/lib/export";
+import ColumnSettings from "./ColumnSettings";
+import SellDialog, { type SellResult } from "./SellDialog";
+import {
+  BUILTIN_META,
+  colLetter,
+  defaultConfig,
+  normaliseConfig,
+  type BuiltinKey,
+  type SheetConfig,
+} from "@/lib/columns";
 
 /* ---------- Types ---------- */
 
 type HoldingRow = {
   id: number;
   symbol: string;
-  market: string;
   name: string;
   quantity: string;
   buyPrice: string;
   buyDate: string | null;
   notes: string;
+  custom?: Record<string, string> | null;
 };
 
 type Quote = {
@@ -62,33 +68,18 @@ function quoteTooltip(quote: Quote | undefined): string | undefined {
   return parts.length ? parts.join(" · ") : undefined;
 }
 
+/** Yahoo symbol for the live USD → INR exchange rate. */
+const FX_SYMBOL = "USDINR=X";
+
 type BaseCcy = "USD" | "INR";
-type DayPerformanceFilter = "ANY" | "GAIN" | "LOSS" | "FLAT";
-type OverallPerformanceFilter = "ANY" | "GAIN" | "LOSS" | "FLAT";
-type PerformanceFilters = {
-  day: DayPerformanceFilter;
-  overall: OverallPerformanceFilter;
-};
 
-const DEFAULT_PERFORMANCE_FILTERS: PerformanceFilters = {
-  day: "ANY",
-  overall: "ANY",
-};
+/** Performance filter: everything, only gainers, or only losers. */
+type PerfFilter = "all" | "gain" | "loss";
 
-type ColKey =
-  | "symbol"
-  | "name"
-  | "quantity"
-  | "buyPrice"
-  | "buyDate"
-  | "holdingDays"
-  | "costBasis"
-  | "livePrice"
-  | "dayChangePct"
-  | "marketValue"
-  | "gain"
-  | "gainPct"
-  | "notes";
+/** Sort state: any column key, ascending or descending. */
+type SortState = { key: ColKey; dir: "asc" | "desc" } | null;
+
+type ColKey = BuiltinKey | string;
 
 type ColDef = {
   key: ColKey;
@@ -98,35 +89,10 @@ type ColDef = {
   editable: boolean;
   align: "left" | "right";
   numeric?: boolean;
+  /** Set for user-defined columns; values live in row.custom */
+  custom?: boolean;
 };
 
-type FieldSettings = {
-  hiddenColumns: ColKey[];
-  columnLabels: Partial<Record<ColKey, string>>;
-};
-
-type FieldSettingsByMarket = Record<"US" | "INDIA", FieldSettings>;
-
-const DEFAULT_FIELD_SETTINGS: FieldSettings = {
-  hiddenColumns: [],
-  columnLabels: {},
-};
-
-const COLS: ColDef[] = [
-  { key: "symbol", letter: "A", label: "Symbol", width: 96, editable: true, align: "left" },
-  { key: "name", letter: "B", label: "Company / Asset", width: 190, editable: true, align: "left" },
-  { key: "quantity", letter: "C", label: "Qty", width: 90, editable: true, align: "right", numeric: true },
-  { key: "buyPrice", letter: "D", label: "Buy Price", width: 100, editable: true, align: "right", numeric: true },
-  { key: "buyDate", letter: "E", label: "Buy Date", width: 110, editable: true, align: "left" },
-  { key: "holdingDays", letter: "F", label: "Holding Days", width: 118, editable: false, align: "right", numeric: true },
-  { key: "costBasis", letter: "G", label: "Cost Basis", width: 110, editable: false, align: "right", numeric: true },
-  { key: "livePrice", letter: "H", label: "Live Price", width: 100, editable: false, align: "right", numeric: true },
-  { key: "dayChangePct", letter: "I", label: "Day %", width: 84, editable: false, align: "right", numeric: true },
-  { key: "marketValue", letter: "J", label: "Mkt Value", width: 115, editable: false, align: "right", numeric: true },
-  { key: "gain", letter: "K", label: "Gain / Loss", width: 115, editable: false, align: "right", numeric: true },
-  { key: "gainPct", letter: "L", label: "G/L %", width: 84, editable: false, align: "right", numeric: true },
-  { key: "notes", letter: "M", label: "Notes", width: 200, editable: true, align: "left" },
-];
 
 const ROW_NUM_W = 44;
 
@@ -163,31 +129,24 @@ function fmtMoney(v: number | null | undefined, ccy: string = "USD"): string {
   return moneyFmt(ccy).format(v);
 }
 
-/** Stable market assignment; suffix fallback supports pre-migration rows. */
-function holdingMarket(row: HoldingRow): "US" | "INDIA" {
-  if (row.market === "INDIA") return "INDIA";
-  const symbol = row.symbol.toUpperCase();
-  return symbol.endsWith(".NS") || symbol.endsWith(".BO") ? "INDIA" : "US";
+/** Currency of a holding: from the live quote, else inferred from suffix. */
+function currencyOf(row: HoldingRow, quote: Quote | undefined): string {
+  if (quote?.currency) return quote.currency;
+  const s = row.symbol.toUpperCase();
+  if (s.endsWith(".NS") || s.endsWith(".BO")) return "INR";
+  return "USD";
 }
 
-/** India-tab bare symbols explicitly query NSE; .BO keeps BSE selection. */
-function quoteSymbolFor(row: HoldingRow): string {
-  const symbol = row.symbol.trim().toUpperCase();
-  if (
-    holdingMarket(row) === "INDIA" &&
-    symbol &&
-    !symbol.includes(".") &&
-    !symbol.includes("=") &&
-    !symbol.includes("-")
-  ) {
-    return `${symbol}.NS`;
-  }
-  return symbol;
-}
-
-/** Currency is fixed by the independent portfolio tab. */
-function currencyOf(row: HoldingRow, _quote: Quote | undefined): string {
-  return holdingMarket(row) === "INDIA" ? "INR" : "USD";
+/**
+ * Normalise a typed ticker for the sheet's market. On the India tab a bare
+ * symbol gets the NSE suffix so RELIANCE becomes RELIANCE.NS.
+ */
+function normaliseSymbol(raw: string, market: BaseCcy): string {
+  const s = raw.trim().toUpperCase();
+  if (!s) return s;
+  if (market !== "INR") return s;
+  if (s.includes(".") || s.includes("=") || s.includes("-")) return s;
+  return `${s}.NS`;
 }
 
 /** Exchange badge for a symbol (NSE / BSE for Indian listings). */
@@ -217,10 +176,7 @@ function daysHeld(buyDate: string | null): number | null {
   if (!buyDate) return null;
   const d = new Date(buyDate + "T00:00:00");
   if (isNaN(d.getTime())) return null;
-  return Math.max(
-    0,
-    Math.floor((Date.now() - d.getTime()) / (24 * 60 * 60 * 1000))
-  );
+  return Math.floor((Date.now() - d.getTime()) / (24 * 60 * 60 * 1000));
 }
 
 function fmtPct(v: number | null | undefined): string {
@@ -264,6 +220,8 @@ function computeRow(row: HoldingRow, quote: Quote | undefined) {
 }
 
 function displayValue(row: HoldingRow, quote: Quote | undefined, key: ColKey): string {
+  // User-defined field: value lives in the row's custom blob.
+  if (!(key in BUILTIN_META)) return row.custom?.[key] ?? "";
   const c = computeRow(row, quote);
   const ccy = currencyOf(row, quote);
   switch (key) {
@@ -277,9 +235,10 @@ function displayValue(row: HoldingRow, quote: Quote | undefined, key: ColKey): s
       return row.symbol || num(row.buyPrice) !== 0 ? fmtMoney(c.buy, ccy) : "";
     case "buyDate":
       return row.buyDate ?? "";
-    case "holdingDays": {
-      const held = daysHeld(row.buyDate);
-      return held === null ? "" : `${held.toLocaleString("en-US")} days`;
+    case "held": {
+      const d = daysHeld(row.buyDate);
+      if (d === null) return "";
+      return d >= 365 ? `${(d / 365).toFixed(1)} yr` : `${d} d`;
     }
     case "costBasis":
       return row.symbol ? fmtMoney(c.costBasis, ccy) : "";
@@ -295,10 +254,13 @@ function displayValue(row: HoldingRow, quote: Quote | undefined, key: ColKey): s
       return fmtPct(c.gainPct);
     case "notes":
       return row.notes;
+    default:
+      return "";
   }
 }
 
 function rawEditValue(row: HoldingRow, key: ColKey): string {
+  if (!(key in BUILTIN_META)) return row.custom?.[key] ?? "";
   switch (key) {
     case "symbol":
       return row.symbol;
@@ -317,20 +279,165 @@ function rawEditValue(row: HoldingRow, key: ColKey): string {
   }
 }
 
+/** Excel-style formula hint for a computed column, using live letters. */
+function formulaHint(key: ColKey, cols: ColDef[], rowNo: number): string {
+  const L = (k: ColKey) => {
+    const c = cols.find((x) => x.key === k);
+    return c ? `${c.letter}${rowNo}` : "—";
+  };
+  switch (key) {
+    case "held":
+      return `=TODAY()-${L("buyDate")}  →  `;
+    case "costBasis":
+      return `=${L("quantity")}*${L("buyPrice")}  →  `;
+    case "marketValue":
+      return `=${L("quantity")}*${L("livePrice")}  →  `;
+    case "gain":
+      return `=${L("marketValue")}-${L("costBasis")}  →  `;
+    case "gainPct":
+      return `=${L("gain")}/${L("costBasis")}  →  `;
+    case "livePrice":
+      return "=LIVE_PRICE()  →  ";
+    case "dayChangePct":
+      return "=DAY_CHANGE()  →  ";
+    default:
+      return "";
+  }
+}
+
+/* ---------- Header stat card ---------- */
+
+function StatCard({
+  label,
+  value,
+  sub,
+  badge,
+  tone = "neutral",
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  badge?: string;
+  tone?: "up" | "down" | "neutral";
+}) {
+  const toneCls =
+    tone === "up"
+      ? "text-emerald-300"
+      : tone === "down"
+        ? "text-rose-300"
+        : "text-white";
+  const badgeCls =
+    tone === "up"
+      ? "bg-emerald-400/20 text-emerald-200"
+      : tone === "down"
+        ? "bg-rose-400/20 text-rose-200"
+        : "bg-white/15 text-white/90";
+  return (
+    <div className="min-w-0 flex-1 rounded border border-white/15 bg-white/10 px-1.5 py-0.5 text-right leading-tight backdrop-blur-sm transition-colors hover:bg-white/15">
+      <div className="truncate text-[8px] font-semibold uppercase tracking-wide text-white/65">
+        {label}
+      </div>
+      <div className="flex items-baseline justify-end gap-1">
+        <span className={`truncate text-[12px] font-bold tabular-nums ${toneCls}`}>
+          {tone === "up" ? "▲" : tone === "down" ? "▼" : ""}
+          {value}
+        </span>
+        {badge && (
+          <span
+            className={`shrink-0 rounded px-0.5 text-[8px] font-bold tabular-nums ${badgeCls}`}
+          >
+            {badge}
+          </span>
+        )}
+      </div>
+      {sub && (
+        <div className="hidden truncate text-[8px] tabular-nums text-white/60 2xl:block">
+          {sub}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Three-way gain / loss / all toggle used in the filter bar. */
+function FilterGroup({
+  label,
+  value,
+  onChange,
+  accent,
+}: {
+  label: string;
+  value: PerfFilter;
+  onChange: (v: PerfFilter) => void;
+  accent: { active: string; pill: string };
+}) {
+  const opts: { key: PerfFilter; text: string; cls: string }[] = [
+    { key: "all", text: "All", cls: accent.active },
+    { key: "gain", text: "▲ Gain", cls: "bg-emerald-600 text-white" },
+    { key: "loss", text: "▼ Loss", cls: "bg-rose-600 text-white" },
+  ];
+  return (
+    <div className="flex shrink-0 items-center gap-1">
+      <span className="font-semibold text-slate-500">{label}</span>
+      <div className="flex overflow-hidden rounded border border-slate-300">
+        {opts.map((o) => (
+          <button
+            key={o.key}
+            onClick={() => onChange(o.key)}
+            title={`${label}: ${o.text}`}
+            className={`px-1.5 py-0.5 font-semibold transition-colors ${
+              value === o.key
+                ? o.cls
+                : "bg-white text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            {o.text}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ---------- Main component ---------- */
 
-type SaleDraft = {
-  quantity: string;
-  sellPrice: string;
-  sellDate: string;
-  notes: string;
-};
-
-export default function PortfolioSheet() {
-  const { currentSheet, openSheet } = useWorkbookNavigation();
-  const portfolioMarket: "US" | "INDIA" =
-    currentSheet === "india" ? "INDIA" : "US";
-  const baseCcy: BaseCcy = portfolioMarket === "INDIA" ? "INR" : "USD";
+export default function PortfolioSheet({
+  market,
+  tabBar,
+  onSold,
+  onCountChange,
+  onFxChange,
+  renderSoldSection,
+  soldCount = 0,
+  onExport,
+  registerExportData,
+  onImport,
+  reloadKey = 0,
+}: {
+  /** Which market this sheet manages. Each tab is fully independent. */
+  market: BaseCcy;
+  tabBar?: ReactNode;
+  onSold?: (sale: SoldRecord) => void;
+  onCountChange?: (n: number) => void;
+  onFxChange?: (fx: number | null) => void;
+  /** Renders the sold-shares table beneath this portfolio's grid. */
+  renderSoldSection?: (
+    restore: (sale: SoldRecord) => Promise<boolean>,
+    lookupHolding: (
+      symbol: string
+    ) => { quantity: number; buyPrice: number } | null
+  ) => ReactNode;
+  /** How many closed trades this market has (for the status bar). */
+  soldCount?: number;
+  /** Export the whole workbook (both sheets). */
+  onExport?: (format: ExportFormat) => void;
+  /** Register this sheet's export-data provider with the workbook. */
+  registerExportData?: (fn: () => SheetData) => void;
+  /** Open the workbook import dialog. */
+  onImport?: () => void;
+  /** Bump to force a reload of holdings (e.g. after an import). */
+  reloadKey?: number;
+}) {
   const [rows, setRows] = useState<HoldingRow[]>([]);
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
   const [loading, setLoading] = useState(true);
@@ -339,134 +446,263 @@ export default function PortfolioSheet() {
   const [sel, setSel] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [editing, setEditing] = useState<{ r: number; c: number; value: string } | null>(null);
   const [status, setStatus] = useState<string>("Ready");
-  const [performanceFilters, setPerformanceFilters] = useState<
-    Record<"US" | "INDIA", PerformanceFilters>
-  >({
-    US: { ...DEFAULT_PERFORMANCE_FILTERS },
-    INDIA: { ...DEFAULT_PERFORMANCE_FILTERS },
-  });
-  const activeFilters = performanceFilters[portfolioMarket];
-  const [fieldSettings, setFieldSettings] = useState<FieldSettingsByMarket>({
-    US: { ...DEFAULT_FIELD_SETTINGS },
-    INDIA: { ...DEFAULT_FIELD_SETTINGS },
-  });
-  const [fieldDraft, setFieldDraft] = useState<FieldSettings | null>(null);
-  const [savingFields, setSavingFields] = useState(false);
-  const activeFieldSettings = fieldSettings[portfolioMarket];
-  const activeCols = useMemo(
-    () =>
-      COLS.filter(
-        (column) =>
-          column.key === "symbol" ||
-          !activeFieldSettings.hiddenColumns.includes(column.key)
-      ).map((column) => ({
-        ...column,
-        label: activeFieldSettings.columnLabels[column.key] || column.label,
-      })),
-    [activeFieldSettings]
+  // This sheet shows exactly one market; the tab decides which.
+  const baseCcy: BaseCcy = market;
+  const isIndia = market === "INR";
+
+  // Per-market column layout, loaded from the server and saved on change.
+  const [config, setConfig] = useState<SheetConfig>(defaultConfig);
+  const [colsOpen, setColsOpen] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/settings/${market}`);
+        if (res.ok && !cancelled) setConfig(normaliseConfig(await res.json()));
+      } catch {
+        /* keep defaults */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [market]);
+
+  const saveConfig = useCallback(
+    async (next: SheetConfig) => {
+      setConfig(next);
+      try {
+        await fetch(`/api/settings/${market}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next),
+        });
+        setStatus("Column layout saved");
+      } catch {
+        setStatus("Could not save column layout");
+      }
+    },
+    [market]
   );
-  const [saleDraft, setSaleDraft] = useState<SaleDraft | null>(null);
-  const [recordingSale, setRecordingSale] = useState(false);
-  const [saleError, setSaleError] = useState("");
+
+  /** Cycle a column through ascending → descending → unsorted. */
+  const toggleSort = useCallback((key: ColKey) => {
+    setSortBy((cur) => {
+      if (!cur || cur.key !== key) return { key, dir: "asc" };
+      if (cur.dir === "asc") return { key, dir: "desc" };
+      return null;
+    });
+  }, []);
+
+  /** Move a dragged column to the position of the column it was dropped on. */
+  const moveColumn = useCallback(
+    (from: ColKey, to: ColKey) => {
+      if (from === to) return;
+      setConfig((cur) => {
+        const builtinKeys = cur.columns.map((c) => c.key as ColKey);
+        const customKeys = cur.custom.map((c) => c.id as ColKey);
+        const fromBuiltin = builtinKeys.includes(from);
+        const toBuiltin = builtinKeys.includes(to);
+        // Reordering only happens within the same group (built-ins or custom).
+        if (fromBuiltin !== toBuiltin) return cur;
+
+        let next: SheetConfig;
+        if (fromBuiltin) {
+          const cols = [...cur.columns];
+          const fi = cols.findIndex((c) => c.key === from);
+          const ti = cols.findIndex((c) => c.key === to);
+          if (fi < 1 || ti < 1) return cur; // Symbol stays pinned first
+          const [moved] = cols.splice(fi, 1);
+          cols.splice(ti, 0, moved);
+          next = { ...cur, columns: cols };
+        } else {
+          const cs = [...cur.custom];
+          const fi = cs.findIndex((c) => c.id === from);
+          const ti = cs.findIndex((c) => c.id === to);
+          if (fi < 0 || ti < 0) return cur;
+          const [moved] = cs.splice(fi, 1);
+          cs.splice(ti, 0, moved);
+          next = { ...cur, custom: cs };
+        }
+        // Persist the new order for this market.
+        void fetch(`/api/settings/${market}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next),
+        }).catch(() => {});
+        return next;
+      });
+      setStatus("Column order updated");
+    },
+    [market]
+  );
+
+  /** Visible columns for this sheet, in the user's chosen order. */
+  const COLS: ColDef[] = useMemo(() => {
+    const out: ColDef[] = [];
+    for (const c of config.columns) {
+      if (!c.visible) continue;
+      const meta = BUILTIN_META[c.key];
+      out.push({
+        key: c.key,
+        letter: "",
+        label: c.label ?? meta.label,
+        width: c.width,
+        editable: meta.editable,
+        align: meta.align,
+      });
+    }
+    for (const c of config.custom) {
+      out.push({
+        key: c.id,
+        letter: "",
+        label: c.label,
+        width: c.width,
+        editable: true,
+        align: c.type === "number" ? "right" : "left",
+        custom: true,
+      });
+    }
+    return out.map((c, i) => ({ ...c, letter: colLetter(i) }));
+  }, [config]);
+
+  // Pending sell, driving the single-window sell dialog.
+  const [sellReq, setSellReq] = useState<{
+    rowId: number;
+    symbol: string;
+    name: string;
+    owned: number;
+    buyPrice: number;
+    currency: string;
+    livePrice: number | null;
+  } | null>(null);
+  const sellReqRef = useRef(sellReq);
+  sellReqRef.current = sellReq;
+
+  // Column drag-and-drop reordering state.
+  const [dragCol, setDragCol] = useState<ColKey | null>(null);
+  const [dropCol, setDropCol] = useState<ColKey | null>(null);
+
+  // Performance filters (combinable) + sort.
+
+  const [dayFilter, setDayFilter] = useState<PerfFilter>("all");
+  const [totalFilter, setTotalFilter] = useState<PerfFilter>("all");
+  const [sortBy, setSortBy] = useState<SortState>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const rowsRef = useRef<HoldingRow[]>(rows);
   rowsRef.current = rows;
 
-  // US and India are independent portfolio sheets backed by a persisted
-  // market field. Performance filters are applied only inside that sheet.
-  const marketRows = useMemo(
-    () => rows.filter((row) => holdingMarket(row) === portfolioMarket),
-    [rows, portfolioMarket]
-  );
+  // Rows visible under the current market filter. Blank rows (no symbol yet)
+  // are always shown so a freshly added row never disappears.
+  const visibleRows = useMemo(() => {
+    const inMarket = rows.filter((row) => {
+      if (!row.symbol.trim()) return true;
+      const q = quotes[row.symbol.toUpperCase()];
+      const ccy = currencyOf(row, q) === "INR" ? "INR" : "USD";
+      return ccy === market;
+    });
 
-  const visibleRows = useMemo(
-    () =>
-      marketRows.filter((row) => {
-        // Keep a new blank row visible while the user is entering its ticker.
-        if (!row.symbol.trim()) return true;
-        const quote = quotes[quoteSymbolFor(row)];
-        const computed = computeRow(row, quote);
-        const day = computed.dayChangePct;
-        const overall = computed.gain;
+    // Apply performance filters. Blank rows always pass so a freshly added
+    // row never disappears while you are typing its ticker.
+    const matches = (v: number | null, f: PerfFilter): boolean => {
+      if (f === "all") return true;
+      if (v === null) return false;
+      return f === "gain" ? v > 0 : v < 0;
+    };
 
-        const matchesDay =
-          activeFilters.day === "ANY" ||
-          (activeFilters.day === "GAIN" && day !== null && day > 0) ||
-          (activeFilters.day === "LOSS" && day !== null && day < 0) ||
-          (activeFilters.day === "FLAT" && day !== null && day === 0);
-        const matchesOverall =
-          activeFilters.overall === "ANY" ||
-          (activeFilters.overall === "GAIN" && overall !== null && overall > 0) ||
-          (activeFilters.overall === "LOSS" && overall !== null && overall < 0) ||
-          (activeFilters.overall === "FLAT" && overall !== null && overall === 0);
-        return matchesDay && matchesOverall;
-      }),
-    [marketRows, quotes, activeFilters]
-  );
+    const filtered = inMarket.filter((row) => {
+      if (!row.symbol.trim()) return true;
+      if (dayFilter === "all" && totalFilter === "all") return true;
+      const q = quotes[row.symbol.toUpperCase()];
+      const c = computeRow(row, q);
+      return (
+        matches(c.dayChangePct, dayFilter) && matches(c.gain, totalFilter)
+      );
+    });
+
+    if (!sortBy) return filtered;
+
+    // Comparable value for any column: numbers sort numerically, dates
+    // chronologically, everything else alphabetically.
+    const sortValue = (row: HoldingRow): number | string | null => {
+      if (!row.symbol.trim()) return null; // blank rows sink to the bottom
+      const q = quotes[row.symbol.toUpperCase()];
+      const c = computeRow(row, q);
+      switch (sortBy.key) {
+        case "symbol":
+          return row.symbol.toUpperCase();
+        case "name":
+          return (row.name || q?.shortName || "").toUpperCase();
+        case "quantity":
+          return c.qty;
+        case "buyPrice":
+          return c.buy;
+        case "buyDate":
+          return row.buyDate ?? null;
+        case "held":
+          return daysHeld(row.buyDate);
+        case "costBasis":
+          return c.costBasis;
+        case "livePrice":
+          return c.price;
+        case "dayChangePct":
+          return c.dayChangePct;
+        case "marketValue":
+          return c.marketValue;
+        case "gain":
+          return c.gain;
+        case "gainPct":
+          return c.gainPct;
+        case "notes":
+          return row.notes.toUpperCase();
+        default: {
+          // Custom field: use its declared type.
+          const def = config.custom.find((x) => x.id === sortBy.key);
+          const raw = row.custom?.[sortBy.key] ?? "";
+          if (!raw) return null;
+          if (def?.type === "number") {
+            const n = num(raw);
+            return Number.isFinite(n) ? n : null;
+          }
+          return raw.toUpperCase();
+        }
+      }
+    };
+
+    const mul = sortBy.dir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      const va = sortValue(a);
+      const vb = sortValue(b);
+      // Nulls and blanks always sink, regardless of direction.
+      if (va === null && vb === null) return 0;
+      if (va === null) return 1;
+      if (vb === null) return -1;
+      if (typeof va === "number" && typeof vb === "number") {
+        return (va - vb) * mul;
+      }
+      return String(va).localeCompare(String(vb)) * mul;
+    });
+  }, [rows, quotes, market, dayFilter, totalFilter, sortBy, config.custom]);
 
   const visibleRef = useRef<HoldingRow[]>(visibleRows);
   visibleRef.current = visibleRows;
-  const activeColsRef = useRef<ColDef[]>(activeCols);
-  activeColsRef.current = activeCols;
 
+  // Keep selection in bounds when the filter changes the visible row count.
   useEffect(() => {
     setEditing(null);
-    setFieldDraft(null);
-    setSel((selection) => ({
-      r: Math.max(
-        0,
-        Math.min(selection.r, Math.max(0, visibleRows.length - 1))
-      ),
-      c: Math.max(0, Math.min(selection.c, activeCols.length - 1)),
+    setSel((s) => ({
+      r: Math.max(0, Math.min(s.r, Math.max(0, visibleRows.length - 1))),
+      c: s.c,
     }));
-  }, [portfolioMarket, visibleRows.length, activeCols.length]);
+  }, [market, dayFilter, totalFilter, sortBy, visibleRows.length]);
 
+  // Report holding count up to the workbook (for the tab badge).
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const response = await fetch(
-          `/api/portfolio-settings/${portfolioMarket}`,
-          { cache: "no-store" }
-        );
-        if (!response.ok) return;
-        const data = await response.json();
-        if (cancelled) return;
-        const validKeys = new Set(COLS.map((column) => column.key));
-        const hiddenColumns = Array.isArray(data.hiddenColumns)
-          ? data.hiddenColumns.filter(
-              (key: unknown): key is ColKey =>
-                typeof key === "string" &&
-                key !== "symbol" &&
-                validKeys.has(key as ColKey)
-            )
-          : [];
-        const columnLabels: Partial<Record<ColKey, string>> = {};
-        if (data.columnLabels && typeof data.columnLabels === "object") {
-          for (const [key, label] of Object.entries(data.columnLabels)) {
-            if (
-              validKeys.has(key as ColKey) &&
-              typeof label === "string" &&
-              label.trim()
-            ) {
-              columnLabels[key as ColKey] = label.trim();
-            }
-          }
-        }
-        setFieldSettings((current) => ({
-          ...current,
-          [portfolioMarket]: { hiddenColumns, columnLabels },
-        }));
-      } catch {
-        // Keep the default field layout if settings cannot be loaded.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [portfolioMarket]);
+    onCountChange?.(rows.length);
+  }, [rows.length, onCountChange]);
 
   /* ----- Data loading ----- */
 
@@ -474,17 +710,15 @@ export default function PortfolioSheet() {
     const symbols =
       symbolList ??
       Array.from(
-        new Set(
-          rowsRef.current
-            .filter((row) => holdingMarket(row) === portfolioMarket)
-            .map(quoteSymbolFor)
-            .filter(Boolean)
-        )
+        new Set(rowsRef.current.map((r) => r.symbol.trim()).filter(Boolean))
       );
     if (symbols.length === 0) {
       setLastUpdated(new Date());
       return;
     }
+    // Always fetch the USD↔INR rate alongside so mixed US + Indian
+    // portfolios can be totaled in a single base currency.
+    if (!symbols.includes(FX_SYMBOL)) symbols.push(FX_SYMBOL);
     setRefreshing(true);
     try {
       const res = await fetch(`/api/quotes?symbols=${encodeURIComponent(symbols.join(","))}`);
@@ -498,24 +732,19 @@ export default function PortfolioSheet() {
     } finally {
       setRefreshing(false);
     }
-  }, [portfolioMarket]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch("/api/holdings");
+        const res = await fetch(`/api/holdings?market=${market}`);
         const data: HoldingRow[] = res.ok ? await res.json() : [];
         if (cancelled) return;
         setRows(data);
         setLoading(false);
         const symbols = Array.from(
-          new Set(
-            data
-              .filter((row) => holdingMarket(row) === portfolioMarket)
-              .map(quoteSymbolFor)
-              .filter(Boolean)
-          )
+          new Set(data.map((r) => r.symbol.trim()).filter(Boolean))
         );
         if (symbols.length) await refreshQuotes(symbols);
       } catch {
@@ -528,38 +757,7 @@ export default function PortfolioSheet() {
     return () => {
       cancelled = true;
     };
-  }, [refreshQuotes]);
-
-  useEffect(() => {
-    const reloadPortfolio = async () => {
-      try {
-        const response = await fetch("/api/holdings", { cache: "no-store" });
-        if (!response.ok) throw new Error("Failed");
-        const data: HoldingRow[] = await response.json();
-        setRows(data);
-        const symbols = Array.from(
-          new Set(
-            data
-              .filter((row) => holdingMarket(row) === portfolioMarket)
-              .map(quoteSymbolFor)
-              .filter(Boolean)
-          )
-        );
-        if (symbols.length) await refreshQuotes(symbols);
-        setStatus(
-          `${portfolioMarket === "INDIA" ? "India" : "US"} Portfolio refreshed`
-        );
-      } catch {
-        setStatus("Refresh the page to reload the Portfolio");
-      }
-    };
-    window.addEventListener(WORKBOOK_IMPORTED_EVENT, reloadPortfolio);
-    window.addEventListener(PORTFOLIO_DATA_CHANGED_EVENT, reloadPortfolio);
-    return () => {
-      window.removeEventListener(WORKBOOK_IMPORTED_EVENT, reloadPortfolio);
-      window.removeEventListener(PORTFOLIO_DATA_CHANGED_EVENT, reloadPortfolio);
-    };
-  }, [portfolioMarket, refreshQuotes]);
+  }, [refreshQuotes, reloadKey, market]);
 
   // Auto-refresh prices every 60 seconds.
   useEffect(() => {
@@ -571,8 +769,12 @@ export default function PortfolioSheet() {
 
   const persistCell = useCallback(
     async (rowId: number, key: ColKey, value: string) => {
-      const payload: Record<string, string | number | null> = {};
-      if (key === "symbol") payload.symbol = value.trim().toUpperCase();
+      const payload: Record<string, unknown> = {};
+      if (!(key in BUILTIN_META)) {
+        // User-defined field: merge into the row's custom blob.
+        const row = rowsRef.current.find((r) => r.id === rowId);
+        payload.custom = { ...(row?.custom ?? {}), [key]: value };
+      } else if (key === "symbol") payload.symbol = normaliseSymbol(value, market);
       else if (key === "name") payload.name = value;
       else if (key === "quantity") payload.quantity = num(value);
       else if (key === "buyPrice") payload.buyPrice = num(value);
@@ -592,14 +794,14 @@ export default function PortfolioSheet() {
         setStatus("Save failed — check connection");
       }
     },
-    []
+    [market]
   );
 
   const commitEdit = useCallback(
     (move: "down" | "up" | "right" | "left" | "stay" = "stay") => {
       setEditing((ed) => {
         if (!ed) return null;
-        const col = activeColsRef.current[ed.c];
+        const col = COLS[ed.c];
         const row = visibleRef.current[ed.r];
         if (row && col.editable) {
           const value = ed.value;
@@ -608,7 +810,11 @@ export default function PortfolioSheet() {
             prev.map((r) => {
               if (r.id !== row.id) return r;
               const updated = { ...r };
-              if (key === "symbol") updated.symbol = value.trim().toUpperCase();
+              if (!(key in BUILTIN_META)) {
+                updated.custom = { ...(r.custom ?? {}), [key]: value };
+                return updated;
+              }
+              if (key === "symbol") updated.symbol = normaliseSymbol(value, market);
               else if (key === "name") updated.name = value;
               else if (key === "quantity") updated.quantity = String(num(value));
               else if (key === "buyPrice") updated.buyPrice = String(num(value));
@@ -619,16 +825,14 @@ export default function PortfolioSheet() {
           );
           void persistCell(row.id, key, value);
           if (key === "symbol" && value.trim()) {
-            void refreshQuotes([
-              quoteSymbolFor({ ...row, symbol: value.trim().toUpperCase() }),
-            ]);
+            void refreshQuotes([normaliseSymbol(value, market)]);
           }
         }
         return null;
       });
       setSel((s) => {
         const maxR = visibleRef.current.length - 1;
-        const maxC = activeColsRef.current.length - 1;
+        const maxC = COLS.length - 1;
         let { r, c } = s;
         if (move === "down") r = Math.min(maxR, r + 1);
         if (move === "up") r = Math.max(0, r - 1);
@@ -636,9 +840,9 @@ export default function PortfolioSheet() {
         if (move === "left") c = Math.max(0, c - 1);
         return { r, c };
       });
-      gridRef.current?.focus();
+      gridRef.current?.focus({ preventScroll: true });
     },
-    [persistCell, refreshQuotes]
+    [persistCell, refreshQuotes, market, COLS]
   );
 
   const addRow = useCallback(async () => {
@@ -648,8 +852,8 @@ export default function PortfolioSheet() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          market,
           symbol: "",
-          market: portfolioMarket,
           name: "",
           quantity: 0,
           buyPrice: 0,
@@ -667,7 +871,7 @@ export default function PortfolioSheet() {
     } catch {
       setStatus("Failed to add row");
     }
-  }, [portfolioMarket]);
+  }, [market]);
 
   const deleteRow = useCallback(async () => {
     const row = visibleRef.current[sel.r];
@@ -682,11 +886,252 @@ export default function PortfolioSheet() {
     }
   }, [sel.r]);
 
+  /**
+   * Sell (fully or partially) the selected holding: logs a record on the
+   * Sold sheet and reduces/removes the position here.
+   */
+  /** Open the sell dialog for the selected holding. */
+  const sellRow = useCallback(() => {
+    const row = visibleRef.current[sel.r];
+    if (!row || !row.symbol.trim()) {
+      setStatus("Select a holding with a symbol to sell");
+      return;
+    }
+    const q = quotes[row.symbol.toUpperCase()];
+    setSellReq({
+      rowId: row.id,
+      symbol: row.symbol,
+      name: row.name || q?.shortName || "",
+      owned: num(row.quantity),
+      buyPrice: num(row.buyPrice),
+      currency: currencyOf(row, q),
+      livePrice: q?.price ?? null,
+    });
+  }, [sel.r, quotes]);
+
+  /** Commit the sale once the dialog is confirmed. */
+  const confirmSell = useCallback(
+    async ({ quantity: sellQty, sellPrice, sellDate }: SellResult) => {
+      const req = sellReqRef.current;
+      if (!req) return;
+      setSellReq(null);
+      const row = rowsRef.current.find((r) => r.id === req.rowId);
+      if (!row) return;
+      const q = quotes[row.symbol.toUpperCase()];
+      const ccy = req.currency;
+      const owned = num(row.quantity);
+
+    setStatus("Recording sale…");
+    try {
+      // Resolve the company name: the row's own name, else the live quote,
+      // else fetch it now so the Sold sheet always shows a name.
+      let saleName = row.name.trim() || q?.shortName || "";
+      if (!saleName) {
+        try {
+          const nres = await fetch(
+            `/api/quotes?symbols=${encodeURIComponent(row.symbol.toUpperCase())}`
+          );
+          if (nres.ok) {
+            const ndata = await nres.json();
+            saleName = ndata?.quotes?.[row.symbol.toUpperCase()]?.shortName ?? "";
+          }
+        } catch {
+          /* fall back to empty name */
+        }
+      }
+
+      const res = await fetch("/api/sales", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          market,
+          symbol: row.symbol,
+          name: saleName,
+          quantity: sellQty,
+          buyPrice: num(row.buyPrice),
+          sellPrice,
+          currency: ccy,
+          buyDate: row.buyDate,
+          sellDate,
+          notes: row.notes,
+        }),
+      });
+      if (!res.ok) {
+        setStatus("Failed to record sale");
+        return;
+      }
+      const sale: SoldRecord = await res.json();
+      onSold?.(sale);
+
+      const remaining = owned - sellQty;
+      if (remaining > 0) {
+        // Partial sale — keep the position with the reduced quantity.
+        setRows((prev) =>
+          prev.map((r) => (r.id === row.id ? { ...r, quantity: String(remaining) } : r))
+        );
+        await fetch(`/api/holdings/${row.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ quantity: remaining }),
+        });
+        setStatus(
+          `Sold ${fmtQty(sellQty)} ${row.symbol} @ ${fmtMoney(sellPrice, ccy)} — ${fmtQty(remaining)} left.`
+        );
+      } else {
+        // Full exit — remove from holdings.
+        setRows((prev) => prev.filter((r) => r.id !== row.id));
+        await fetch(`/api/holdings/${row.id}`, { method: "DELETE" });
+        setStatus(`Closed ${row.symbol} @ ${fmtMoney(sellPrice, ccy)}.`);
+      }
+    } catch {
+      setStatus("Failed to record sale — check connection");
+    }
+    },
+    [quotes, onSold, market]
+  );
+
+  /**
+   * Undo a sale: put the shares back into Holdings. If the symbol is still
+   * held, merge the quantity and recompute a weighted-average buy price;
+   * otherwise re-create the position. Returns true on success.
+   */
+  const restoreSale = useCallback(async (sale: SoldRecord): Promise<boolean> => {
+    const symbol = sale.symbol.trim().toUpperCase();
+    if (!symbol) return true; // blank row — nothing to restore
+    const qty = num(sale.quantity);
+    const buy = num(sale.buyPrice);
+
+    const existing = rowsRef.current.find(
+      (r) => r.symbol.trim().toUpperCase() === symbol
+    );
+
+    try {
+      if (existing) {
+        // Merge back into the open position (weighted-average cost).
+        const exQty = num(existing.quantity);
+        const exBuy = num(existing.buyPrice);
+        const newQty = Number((exQty + qty).toFixed(6));
+        // Weighted-average cost basis across the existing and restored lots.
+        const newBuy =
+          newQty > 0
+            ? Number(((exQty * exBuy + qty * buy) / newQty).toFixed(4))
+            : exBuy || buy;
+        const res = await fetch(`/api/holdings/${existing.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ quantity: newQty, buyPrice: newBuy }),
+        });
+        if (!res.ok) return false;
+        setRows((prev) =>
+          prev.map((r) =>
+            r.id === existing.id
+              ? { ...r, quantity: String(newQty), buyPrice: String(newBuy) }
+              : r
+          )
+        );
+      } else {
+        // Re-create the closed position.
+        const res = await fetch("/api/holdings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            market,
+            symbol,
+            name: sale.name ?? "",
+            quantity: qty,
+            buyPrice: buy,
+            buyDate: sale.buyDate,
+            notes: sale.notes ?? "",
+          }),
+        });
+        if (!res.ok) return false;
+        const created: HoldingRow = await res.json();
+        setRows((prev) => [...prev, created]);
+      }
+      void refreshQuotes([symbol]);
+      setStatus(`${fmtQty(qty)} ${symbol} returned to your portfolio`);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [refreshQuotes, market]);
+
+  /** Current open position for a symbol (used by the return dialog). */
+  const lookupHolding = useCallback(
+    (symbol: string) => {
+      const sym = symbol.trim().toUpperCase();
+      const r = rowsRef.current.find(
+        (x) => x.symbol.trim().toUpperCase() === sym
+      );
+      return r ? { quantity: num(r.quantity), buyPrice: num(r.buyPrice) } : null;
+    },
+    []
+  );
+
+  /** Provide Holdings data to the workbook-wide exporter. */
+  const buildExportData = useCallback((): SheetData => {
+    const body = rowsRef.current
+      .filter((r) => r.symbol.trim())
+      .map((row) => {
+        const q = quotes[row.symbol.toUpperCase()];
+        return COLS.map((col) => displayValue(row, q, col.key));
+      });
+
+    // Per-currency totals so the export mirrors the on-screen Σ rows.
+    const sub: Record<string, { cost: number; value: number; n: number }> = {};
+    for (const row of rowsRef.current) {
+      if (!row.symbol.trim()) continue;
+      const q = quotes[row.symbol.toUpperCase()];
+      const c = computeRow(row, q);
+      const ccy = currencyOf(row, q);
+      const s = (sub[ccy] ??= { cost: 0, value: 0, n: 0 });
+      s.cost += c.costBasis;
+      if (c.marketValue !== null) s.value += c.marketValue;
+      s.n++;
+    }
+    const totalRows = Object.entries(sub).map(([ccy, s]) => {
+      const gain = s.value - s.cost;
+      return COLS.map((col) => {
+        switch (col.key) {
+          case "symbol":
+            return `TOTAL (${ccy})`;
+          case "name":
+            return `${s.n} position(s)`;
+          case "costBasis":
+            return fmtMoney(s.cost, ccy);
+          case "marketValue":
+            return fmtMoney(s.value, ccy);
+          case "gain":
+            return fmtMoney(gain, ccy);
+          case "gainPct":
+            return fmtPct(s.cost !== 0 ? (gain / s.cost) * 100 : null);
+          default:
+            return "";
+        }
+      });
+    });
+    const fx = quotes[FX_SYMBOL]?.price ?? null;
+    if (fx) {
+      totalRows.push(["FX rate used", `1 USD = ₹${fx.toFixed(2)}`]);
+    }
+
+    return {
+      name: "Holdings",
+      headers: COLS.map((c) => c.label),
+      rows: body,
+      totals: totalRows,
+    };
+  }, [quotes, COLS, market]);
+
+  useEffect(() => {
+    registerExportData?.(buildExportData);
+  }, [registerExportData, buildExportData]);
+
   /* ----- Keyboard handling on the grid ----- */
 
   const startEditing = useCallback(
     (r: number, c: number, initial?: string) => {
-      const col = activeColsRef.current[c];
+      const col = COLS[c];
       const row = visibleRef.current[r];
       if (!col?.editable || !row) return;
       setEditing({
@@ -695,14 +1140,14 @@ export default function PortfolioSheet() {
         value: initial !== undefined ? initial : rawEditValue(row, col.key),
       });
     },
-    []
+    [COLS]
   );
 
   const onGridKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (editing) return; // input handles its own keys
       const maxR = visibleRows.length - 1;
-      const maxC = activeColsRef.current.length - 1;
+      const maxC = COLS.length - 1;
       const { r, c } = sel;
 
       if (e.key === "ArrowDown") { e.preventDefault(); setSel({ r: Math.min(maxR, r + 1), c }); }
@@ -718,7 +1163,7 @@ export default function PortfolioSheet() {
         startEditing(r, c);
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
-        const col = activeColsRef.current[c];
+        const col = COLS[c];
         const row = visibleRows[r];
         if (col.editable && row) {
           setEditing({ r, c, value: "" });
@@ -735,7 +1180,7 @@ export default function PortfolioSheet() {
         startEditing(r, c, e.key);
       }
     },
-    [editing, visibleRows, sel, startEditing, commitEdit]
+    [editing, visibleRows, sel, startEditing, commitEdit, COLS]
   );
 
   const onInputKeyDown = useCallback(
@@ -745,480 +1190,475 @@ export default function PortfolioSheet() {
       else if (e.key === "Escape") {
         e.preventDefault();
         setEditing(null);
-        gridRef.current?.focus();
+        gridRef.current?.focus({ preventScroll: true });
       }
     },
     [commitEdit]
   );
 
   useEffect(() => {
-    if (editing) inputRef.current?.focus();
+    if (editing) inputRef.current?.focus({ preventScroll: true });
   }, [editing?.r, editing?.c]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ----- Totals ----- */
 
-  const totals = useMemo(() => {
-    let cost = 0;
-    let value = 0;
-    let dayChange = 0;
-    let hasValue = false;
-    let count = 0;
+  const fxUsdInr = quotes[FX_SYMBOL]?.price ?? null;
 
+  // Share the live FX rate with the workbook (used by the Sold sheet).
+  useEffect(() => {
+    onFxChange?.(fxUsdInr);
+  }, [fxUsdInr, onFxChange]);
+
+  const totals = useMemo(() => {
+    // Per-market subtotals in each market's NATIVE currency (no FX applied),
+    // so US and Indian numbers are never silently mixed.
+    const mkSub = () => ({
+      cost: 0,
+      value: 0,
+      dayChange: 0,
+      hasValue: false,
+      count: 0,
+    });
+    const sub: Record<BaseCcy, ReturnType<typeof mkSub>> = {
+      USD: mkSub(),
+      INR: mkSub(),
+    };
+
+    // Totals cover only the rows visible under the active market filter.
     for (const row of visibleRows) {
       if (!row.symbol.trim()) continue;
-      const quote = quotes[quoteSymbolFor(row)];
-      const computed = computeRow(row, quote);
-      count++;
-      cost += computed.costBasis;
-      if (computed.marketValue !== null) {
-        value += computed.marketValue;
-        hasValue = true;
-        if (quote?.change !== null && quote?.change !== undefined) {
-          dayChange += computed.qty * quote.change;
+      const q = quotes[row.symbol.toUpperCase()];
+      const c = computeRow(row, q);
+      const ccy: BaseCcy = currencyOf(row, q) === "INR" ? "INR" : "USD";
+      const s = sub[ccy];
+      s.count++;
+      s.cost += c.costBasis;
+      if (c.marketValue !== null) {
+        s.value += c.marketValue;
+        s.hasValue = true;
+        if (q?.change !== null && q?.change !== undefined) {
+          s.dayChange += c.qty * q.change;
         }
       }
     }
 
-    const marketValue = hasValue ? value : null;
-    const gain = marketValue !== null ? marketValue - cost : null;
-    return {
-      cost,
-      value: marketValue,
-      gain,
-      gainPct: gain !== null && cost !== 0 ? (gain / cost) * 100 : null,
-      dayChange: hasValue ? dayChange : null,
-      count,
+    const finalize = (s: ReturnType<typeof mkSub>) => {
+      const gain = s.hasValue ? s.value - s.cost : null;
+      return {
+        cost: s.cost,
+        value: s.hasValue ? s.value : null,
+        gain,
+        gainPct: gain !== null && s.cost !== 0 ? (gain / s.cost) * 100 : null,
+        dayChange: s.hasValue ? s.dayChange : null,
+        count: s.count,
+      };
     };
-  }, [visibleRows, quotes]);
 
-  const selCol = activeCols[sel.c] ?? activeCols[0];
+    const usd = finalize(sub.USD);
+    const inr = finalize(sub.INR);
+
+    // Combined grand total converted into the base currency at the live FX
+    // rate. Only meaningful when the FX rate is loaded (or one side is empty).
+    const conv = (v: number, from: BaseCcy): number | null => {
+      if (from === baseCcy) return v;
+      if (fxUsdInr === null || fxUsdInr === 0) return null;
+      return from === "INR" ? v / fxUsdInr : v * fxUsdInr;
+    };
+    const addPair = (a: number | null, b: number | null): number | null =>
+      a === null || b === null ? null : a + b;
+
+    const cost = addPair(conv(usd.cost, "USD"), conv(inr.cost, "INR"));
+    const value =
+      usd.value === null && inr.value === null
+        ? null
+        : addPair(conv(usd.value ?? 0, "USD"), conv(inr.value ?? 0, "INR"));
+    const dayChange =
+      usd.dayChange === null && inr.dayChange === null
+        ? null
+        : addPair(conv(usd.dayChange ?? 0, "USD"), conv(inr.dayChange ?? 0, "INR"));
+    const gain = value !== null && cost !== null ? value - cost : null;
+    const gainPct =
+      gain !== null && cost !== null && cost !== 0 ? (gain / cost) * 100 : null;
+
+    return {
+      usd,
+      inr,
+      // true when both markets have holdings → grand total is FX-converted
+      mixed: usd.count > 0 && inr.count > 0,
+      fxPending:
+        usd.count > 0 && inr.count > 0 && (fxUsdInr === null || fxUsdInr === 0),
+      cost: cost ?? 0,
+      value,
+      gain,
+      gainPct,
+      dayChange,
+    };
+  }, [visibleRows, quotes, baseCcy, fxUsdInr]);
+
+  /* ----- Filter-bar derived values ----- */
+
+  const accent = isIndia
+    ? {
+        active: "bg-[#b45309] text-white",
+        pill: "bg-amber-100 text-amber-800",
+        text: "text-[#b45309]",
+        head: "bg-[#f0e0c0] text-[#6b4500]",
+      }
+    : {
+        active: "bg-[#217346] text-white",
+        pill: "bg-emerald-100 text-emerald-800",
+        text: "text-[#217346]",
+        head: "bg-[#cde5d8] text-[#0f5132]",
+      };
+
+  const filtersActive =
+    dayFilter !== "all" || totalFilter !== "all" || sortBy !== null;
+
+  // How many holdings belong to this market, before performance filtering.
+  const marketCount = useMemo(
+    () =>
+      rows.filter((r) => {
+        if (!r.symbol.trim()) return false;
+        const q = quotes[r.symbol.toUpperCase()];
+        return (currencyOf(r, q) === "INR" ? "INR" : "USD") === market;
+      }).length,
+    [rows, quotes, market]
+  );
+
+  const matchCount = visibleRows.filter((r) => r.symbol.trim()).length;
+
+  // Up / down counts for today, across this market (ignores filters).
+  const filterSummary = useMemo(() => {
+    let up = 0;
+    let down = 0;
+    for (const r of rows) {
+      if (!r.symbol.trim()) continue;
+      const q = quotes[r.symbol.toUpperCase()];
+      if ((currencyOf(r, q) === "INR" ? "INR" : "USD") !== market) continue;
+      const pct = q?.changePercent;
+      if (pct === null || pct === undefined) continue;
+      if (pct > 0) up++;
+      else if (pct < 0) down++;
+    }
+    return { up, down };
+  }, [rows, quotes, market]);
+
+  const selCol = COLS[sel.c];
   const selRow = visibleRows[sel.r];
-  const selQuote = selRow ? quotes[quoteSymbolFor(selRow)] : undefined;
+  const selQuote = selRow ? quotes[selRow.symbol.toUpperCase()] : undefined;
   const formulaBarValue = selRow
     ? selCol.editable
       ? rawEditValue(selRow, selCol.key)
       : displayValue(selRow, selQuote, selCol.key)
     : "";
 
-  const openSaleDialog = () => {
-    if (!selRow || !selRow.symbol.trim()) {
-      setStatus("Select a holding with a symbol before recording a sale");
-      return;
-    }
-    setSaleError("");
-    setSaleDraft({
-      quantity: String(num(selRow.quantity)),
-      sellPrice: selQuote?.price !== null && selQuote?.price !== undefined
-        ? String(selQuote.price)
-        : "",
-      sellDate: new Date().toISOString().slice(0, 10),
-      notes: "",
-    });
-  };
-
-  const recordSale = async () => {
-    if (!selRow || !saleDraft) return;
-    const quantity = num(saleDraft.quantity);
-    const activeQuantity = num(selRow.quantity);
-    const sellPrice = num(saleDraft.sellPrice);
-    if (quantity <= 0 || quantity > activeQuantity) {
-      setSaleError(`Quantity must be between 0 and ${fmtQty(activeQuantity)}.`);
-      return;
-    }
-    if (!saleDraft.sellPrice.trim() || sellPrice < 0) {
-      setSaleError("Enter a valid sell price.");
-      return;
-    }
-    if (!saleDraft.sellDate) {
-      setSaleError("Select the sell date.");
-      return;
-    }
-
-    setRecordingSale(true);
-    setSaleError("");
-    try {
-      const response = await fetch(`/api/holdings/${selRow.id}/sell`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: selRow.name.trim() || selQuote?.shortName || selRow.symbol,
-          quantity,
-          sellPrice,
-          sellDate: saleDraft.sellDate,
-          notes: saleDraft.notes,
-          currency: currencyOf(selRow, selQuote),
-        }),
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        setSaleError(result.error || "Failed to record sale");
-        return;
-      }
-
-      if (result.remainingQuantity <= 0) {
-        setRows((current) => current.filter((row) => row.id !== selRow.id));
-      } else {
-        setRows((current) =>
-          current.map((row) =>
-            row.id === selRow.id
-              ? { ...row, quantity: String(result.remainingQuantity) }
-              : row
-          )
-        );
-      }
-      setSaleDraft(null);
-      setStatus(
-        result.remainingQuantity <= 0
-          ? `${selRow.symbol} sold and added below in Sold Shares`
-          : `${fmtQty(quantity)} ${selRow.symbol} sold; ${fmtQty(result.remainingQuantity)} remain`
-      );
-      window.dispatchEvent(new Event(PORTFOLIO_DATA_CHANGED_EVENT));
-    } catch {
-      setSaleError("Could not record the sale. Check your connection.");
-    } finally {
-      setRecordingSale(false);
-    }
-  };
-
-  const openFieldCustomizer = () => {
-    setFieldDraft({
-      hiddenColumns: [...activeFieldSettings.hiddenColumns],
-      columnLabels: { ...activeFieldSettings.columnLabels },
-    });
-  };
-
-  const saveFieldCustomizer = async () => {
-    if (!fieldDraft) return;
-    setSavingFields(true);
-    try {
-      const response = await fetch(
-        `/api/portfolio-settings/${portfolioMarket}`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(fieldDraft),
-        }
-      );
-      if (!response.ok) throw new Error("Failed to save field settings");
-      const saved = await response.json();
-      const nextSettings: FieldSettings = {
-        hiddenColumns: (saved.hiddenColumns ?? []) as ColKey[],
-        columnLabels: saved.columnLabels ?? {},
-      };
-      setFieldSettings((current) => ({
-        ...current,
-        [portfolioMarket]: nextSettings,
-      }));
-      setFieldDraft(null);
-      setStatus(
-        `${portfolioMarket === "INDIA" ? "India" : "US"} fields saved`
-      );
-    } catch {
-      setStatus("Could not save field settings");
-    } finally {
-      setSavingFields(false);
-    }
-  };
-
-  const resetFieldCustomizer = async () => {
-    setSavingFields(true);
-    try {
-      const response = await fetch(
-        `/api/portfolio-settings/${portfolioMarket}`,
-        { method: "DELETE" }
-      );
-      if (!response.ok) throw new Error("Failed to reset field settings");
-      setFieldSettings((current) => ({
-        ...current,
-        [portfolioMarket]: {
-          hiddenColumns: [],
-          columnLabels: {},
-        },
-      }));
-      setFieldDraft({ hiddenColumns: [], columnLabels: {} });
-      setStatus(
-        `${portfolioMarket === "INDIA" ? "India" : "US"} fields reset`
-      );
-    } catch {
-      setStatus("Could not reset field settings");
-    } finally {
-      setSavingFields(false);
-    }
-  };
-
-  const totalWidth =
-    ROW_NUM_W + activeCols.reduce((total, column) => total + column.width, 0);
+  const totalWidth = ROW_NUM_W + COLS.reduce((a, c) => a + c.width, 0);
 
   /* ----- Render ----- */
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#f3f2f1] text-[13px]">
-      {/* Independent market dashboard header */}
+    <div className="flex h-screen flex-col overflow-hidden bg-[#f3f2f1] text-[13px]">
+      {/* Title bar */}
       <header
-        className={`relative shrink-0 overflow-hidden text-white shadow-[0_2px_10px_rgba(15,55,37,0.25)] ${
-          portfolioMarket === "INDIA"
-            ? "bg-gradient-to-r from-[#5a2c0b] via-[#a34f12] to-[#d97706]"
-            : "bg-gradient-to-r from-[#102a56] via-[#17447d] to-[#2563a6]"
+        className={`relative overflow-hidden px-3 py-1 text-white shadow-md ${
+          isIndia
+            ? "bg-gradient-to-r from-[#7c3a00] via-[#9a5200] to-[#b45309]"
+            : "bg-gradient-to-r from-[#12512f] via-[#1a6b41] to-[#217346]"
         }`}
       >
-        <div className="pointer-events-none absolute -right-16 -top-20 h-52 w-52 rounded-full bg-white/10 blur-2xl" />
-        <div className="relative grid grid-cols-3 items-stretch gap-1.5 px-2 py-1.5 md:grid-cols-[1.05fr_.85fr_.85fr_.85fr_1fr]">
-          <div className="col-span-3 flex min-w-0 items-center gap-2 pr-1 md:col-span-1">
-            <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-lg shadow-sm backdrop-blur-sm">
-              {portfolioMarket === "INDIA" ? "🇮🇳" : "🇺🇸"}
-              <span className="absolute -bottom-1 -right-1 rounded-full border border-current bg-emerald-300 px-0.5 text-[7px] font-black text-[#123d2a]">
-                LIVE
-              </span>
+        {/* subtle decorative glow */}
+        <div className="pointer-events-none absolute -right-24 -top-24 h-56 w-56 rounded-full bg-emerald-300/10 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-28 left-1/3 h-48 w-48 rounded-full bg-emerald-200/5 blur-3xl" />
+
+        <div className="relative flex items-center gap-1.5">
+          {/* Brand */}
+          <div className="flex min-w-0 shrink items-center gap-2">
+            <div
+              className={`hidden h-6 w-6 shrink-0 items-center justify-center rounded bg-white/95 text-[11px] font-black shadow-sm sm:flex ${
+                isIndia ? "text-[#b45309]" : "text-[#217346]"
+              }`}
+            >
+              X
             </div>
             <div className="min-w-0">
-              <div className="text-[8px] font-semibold uppercase tracking-[0.14em] text-white/65">
-                Independent Portfolio
+              <div className="truncate text-[11.5px] font-bold leading-tight tracking-tight">
+                {isIndia ? "India" : "US"}
+                <span className="hidden lg:inline"> Portfolio</span>
+                <span className="opacity-70">.xlsx</span>
               </div>
-              <h1 className="truncate text-sm font-bold leading-tight">
-                {portfolioMarket === "INDIA" ? "India Portfolio" : "US Portfolio"}
-              </h1>
-              <div className="flex items-center gap-1 text-[9px] leading-tight text-white/70">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
-                Live {portfolioMarket === "INDIA" ? "NSE/BSE" : "US"} · Saved
-              </div>
-            </div>
-          </div>
-
-          <div className="min-w-0 rounded-lg border border-white/10 bg-white/[0.09] px-2 py-1 shadow-sm backdrop-blur-sm">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[8px] font-semibold uppercase tracking-wider text-white/65">
-                Portfolio Value
-              </span>
-              <span className="rounded bg-white/10 px-1 py-0.5 text-[7px] font-bold text-white/80">
-                {baseCcy}
-              </span>
-            </div>
-            <div
-              className="truncate text-sm font-bold leading-tight tracking-tight tabular-nums sm:text-base"
-              title={totals.value !== null ? fmtMoney(totals.value, baseCcy) : undefined}
-            >
-              {totals.value !== null ? fmtMoney(totals.value, baseCcy) : "—"}
-            </div>
-            <div className="truncate text-[8px] leading-tight text-white/65">
-              {totals.count} holding{totals.count === 1 ? "" : "s"} · native {baseCcy}
-            </div>
-          </div>
-
-          <div className="min-w-0 rounded-lg border border-white/10 bg-white/[0.09] px-2 py-1 shadow-sm backdrop-blur-sm">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[8px] font-semibold uppercase tracking-wider text-white/65">
-                Total Return
-              </span>
-              {totals.gainPct !== null && (
-                <span
-                    className={`rounded-full px-1 py-0.5 text-[7px] font-bold ${
-                    totals.gainPct >= 0
-                      ? "bg-emerald-300/20 text-emerald-100"
-                      : "bg-red-300/20 text-red-100"
-                  }`}
-                >
-                  {fmtPct(totals.gainPct)}
+              <div className="flex items-center gap-1 truncate text-[9px] leading-tight text-white/75">
+                <span className="relative flex h-1.5 w-1.5">
+                  <span
+                    className={`absolute inline-flex h-full w-full rounded-full ${
+                      refreshing ? "animate-ping bg-amber-300" : "bg-emerald-400"
+                    } opacity-75`}
+                  />
+                  <span
+                    className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                      refreshing ? "bg-amber-300" : "bg-emerald-400"
+                    }`}
+                  />
                 </span>
-              )}
-            </div>
-            <div
-              className={`truncate text-sm font-bold leading-tight tracking-tight tabular-nums sm:text-base ${
-                totals.gain === null
-                  ? "text-white"
-                  : totals.gain >= 0
-                    ? "text-emerald-200"
-                    : "text-red-200"
-              }`}
-            >
-              {totals.gain !== null ? fmtMoney(totals.gain, baseCcy) : "—"}
-            </div>
-            <div className="truncate text-[8px] leading-tight text-white/65">
-              Unrealized P&amp;L
+                <span className="truncate">
+                  {refreshing
+                    ? "Updating…"
+                    : lastUpdated
+                      ? `Live · ${lastUpdated.toLocaleTimeString()}`
+                      : "Connecting…"}
+                </span>
+              </div>
             </div>
           </div>
 
-          <div className="min-w-0 rounded-lg border border-white/10 bg-white/[0.09] px-2 py-1 shadow-sm backdrop-blur-sm">
-            <div className="text-[8px] font-semibold uppercase tracking-wider text-white/65">
-              Today&apos;s Move
-            </div>
-            <div
-              className={`truncate text-sm font-bold leading-tight tracking-tight tabular-nums sm:text-base ${
-                totals.dayChange === null
-                  ? "text-white"
-                  : totals.dayChange >= 0
-                    ? "text-emerald-200"
-                    : "text-red-200"
-              }`}
-            >
-              {totals.dayChange !== null
-                ? fmtMoney(totals.dayChange, baseCcy)
-                : "—"}
-            </div>
-            <div className="truncate text-[8px] leading-tight text-white/65">Current session</div>
-          </div>
+          {/* Stat cards */}
+          <div className="ml-auto flex min-w-0 flex-1 items-stretch gap-1">
+            <StatCard
+              label={`Market Value${totals.mixed ? ` · ${baseCcy}` : ""}`}
+              value={
+                totals.fxPending
+                  ? "FX…"
+                  : totals.value !== null
+                    ? fmtMoney(totals.value, baseCcy)
+                    : "—"
+              }
+              sub={
+                totals.mixed && !totals.fxPending
+                  ? `🇺🇸 ${totals.usd.value !== null ? fmtMoney(totals.usd.value, "USD") : "—"} + 🇮🇳 ${totals.inr.value !== null ? fmtMoney(totals.inr.value, "INR") : "—"}`
+                  : `${visibleRows.filter((r) => r.symbol.trim()).length} position${
+                      visibleRows.filter((r) => r.symbol.trim()).length === 1 ? "" : "s"
+                    }`
+              }
+            />
+            <StatCard
+              label={`Total Gain / Loss${totals.mixed ? ` · ${baseCcy}` : ""}`}
+              value={
+                totals.fxPending
+                  ? "FX…"
+                  : totals.gain !== null
+                    ? fmtMoney(totals.gain, baseCcy)
+                    : "—"
+              }
+              tone={totals.gain === null ? "neutral" : totals.gain >= 0 ? "up" : "down"}
+              badge={totals.gain !== null && !totals.fxPending ? fmtPct(totals.gainPct) : undefined}
+              sub={
+                totals.mixed && !totals.fxPending
+                  ? `🇺🇸 ${totals.usd.gain !== null ? fmtMoney(totals.usd.gain, "USD") : "—"} · 🇮🇳 ${totals.inr.gain !== null ? fmtMoney(totals.inr.gain, "INR") : "—"}`
+                  : undefined
+              }
+            />
+            <StatCard
+              label={`Day Change${totals.mixed ? ` · ${baseCcy}` : ""}`}
+              value={
+                totals.fxPending
+                  ? "FX…"
+                  : totals.dayChange !== null
+                    ? fmtMoney(totals.dayChange, baseCcy)
+                    : "—"
+              }
+              tone={
+                totals.dayChange === null ? "neutral" : totals.dayChange >= 0 ? "up" : "down"
+              }
+              sub={
+                totals.mixed && !totals.fxPending
+                  ? `🇺🇸 ${totals.usd.dayChange !== null ? fmtMoney(totals.usd.dayChange, "USD") : "—"} · 🇮🇳 ${totals.inr.dayChange !== null ? fmtMoney(totals.inr.dayChange, "INR") : "—"}`
+                  : undefined
+              }
+            />
 
-          <div className="col-span-3 flex min-w-0 items-center rounded-lg border border-white/10 bg-black/10 p-1 backdrop-blur-sm md:col-span-1">
-            <div className="flex w-full overflow-hidden rounded-md border border-white/20 bg-black/10 p-0.5 text-[9px] font-semibold">
-              <button
-                onClick={() => openSheet("us")}
-                className={`flex-1 rounded px-2 py-1 transition-colors ${
-                  portfolioMarket === "US"
-                    ? "bg-white text-[#17447d] shadow-sm"
-                    : "text-white hover:bg-white/10"
+            {/* Market identity + FX reference */}
+            <div className="hidden shrink-0 flex-col items-end justify-center rounded border border-white/15 bg-white/10 px-1.5 py-0.5 leading-tight backdrop-blur-sm md:flex">
+              <div
+                className={`whitespace-nowrap rounded bg-white px-1 text-[9px] font-bold ${
+                  isIndia ? "text-[#b45309]" : "text-[#166534]"
                 }`}
               >
-                🇺🇸 US
-              </button>
-              <button
-                onClick={() => openSheet("india")}
-                className={`flex-1 rounded px-2 py-1 transition-colors ${
-                  portfolioMarket === "INDIA"
-                    ? "bg-white text-[#a34f12] shadow-sm"
-                    : "text-white hover:bg-white/10"
-                }`}
-              >
-                🇮🇳 India
-              </button>
+                {isIndia ? "🇮🇳 NSE/BSE" : "🇺🇸 US"}
+              </div>
+              <div className="whitespace-nowrap text-[8px] tabular-nums text-white/70">
+                {fxUsdInr !== null ? `₹${fxUsdInr.toFixed(2)}/$` : "FX…"}
+              </div>
             </div>
           </div>
         </div>
       </header>
 
       {/* Ribbon / toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[#d1d1d1] bg-white px-2 py-1 text-[11px]">
+      <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[#d1d1d1] bg-white px-2 py-0.5 text-[11px]">
         <button
           onClick={addRow}
-          className="rounded border border-[#c8c8c8] bg-white px-2 py-1 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-[#e6f2ec] hover:border-[#217346]"
         >
-          ＋ Add Row
+          ＋ Add
+        </button>
+        <button
+          onClick={sellRow}
+          disabled={!selRow || !selRow.symbol.trim()}
+          className="shrink-0 rounded border border-[#c8a800] bg-[#fff9e6] px-2 py-0.5 font-semibold text-[#8a5a00] hover:border-[#8a5a00] hover:bg-[#fdf0cc] disabled:opacity-40"
+          title="Sell this holding (full or partial) and log it on the Sold tab"
+        >
+          💰 Sell
         </button>
         <button
           onClick={deleteRow}
           disabled={!selRow}
-          className="rounded border border-[#c8c8c8] bg-white px-2 py-1 font-medium text-slate-700 hover:border-red-400 hover:bg-red-50 disabled:opacity-40"
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-red-50 hover:border-red-400 disabled:opacity-40"
         >
-          ✕ Delete Row
-        </button>
-        <button
-          type="button"
-          onClick={openFieldCustomizer}
-          className="rounded border border-[#c8c8c8] bg-white px-2 py-1 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
-          title={`Customize ${portfolioMarket === "INDIA" ? "India" : "US"} Portfolio fields`}
-        >
-          ⚙ Fields
-        </button>
-        <button
-          onClick={openSaleDialog}
-          disabled={!selRow || !selRow.symbol.trim()}
-          className="rounded border border-[#217346] bg-[#217346] px-2 py-1 font-semibold text-white hover:bg-[#185b38] disabled:border-slate-300 disabled:bg-slate-300"
-          title="Record a full or partial sale in the Sold Shares table below"
-        >
-          ↗ Record Sale
+          ✕ Delete
         </button>
         <div className="mx-1 h-5 w-px bg-[#d1d1d1]" />
         <button
           onClick={() => refreshQuotes()}
           disabled={refreshing}
-          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-1 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec] disabled:opacity-50"
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-[#e6f2ec] hover:border-[#217346] disabled:opacity-50"
         >
-          {refreshing ? "⟳ Refreshing…" : "⟳ Refresh Prices"}
+          {refreshing ? "⟳ Refreshing…" : "⟳ Refresh"}
         </button>
-        <div className="mx-1 h-5 w-px shrink-0 bg-[#d1d1d1]" />
-        <div className="order-last grid w-full min-w-0 grid-cols-2 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 p-0.5 sm:grid-cols-[auto_minmax(125px,1fr)_minmax(150px,1fr)_auto_auto] xl:order-none xl:w-auto xl:flex-1 xl:grid-cols-[auto_minmax(105px,.8fr)_minmax(130px,1fr)_auto_auto]">
-          <span className="hidden px-1 text-[9px] font-bold uppercase tracking-wide text-slate-500 sm:block">
-            Filters
+        <button
+          onClick={() => onExport?.("xlsx")}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Download both sheets (Holdings + Sold) as one Excel workbook"
+        >
+          ⬇ Excel
+        </button>
+        <button
+          onClick={() => onExport?.("csv")}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Download both sheets as one combined CSV"
+        >
+          ⬇ CSV
+        </button>
+        <button
+          onClick={() => setColsOpen(true)}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Show/hide, rename, reorder and add your own columns for this portfolio"
+        >
+          ⚙ Columns
+        </button>
+        <button
+          onClick={onImport}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Import holdings and sold shares from an Excel or CSV file"
+        >
+          ⬆ Import
+        </button>
+        <div className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-500">
+          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
+            auto-refresh 60s
           </span>
-          <label className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-1">
-            <span className="text-[10px] font-semibold text-slate-500">Today</span>
-            <select
-              value={activeFilters.day}
-              onChange={(event) =>
-                setPerformanceFilters((current) => ({
-                  ...current,
-                  [portfolioMarket]: {
-                    ...current[portfolioMarket],
-                    day: event.target.value as DayPerformanceFilter,
-                  },
-                }))
-              }
-              className="h-6 min-w-0 w-full rounded border border-slate-300 bg-white px-1 text-[10px] font-medium text-slate-700 outline-none focus:border-[#217346]"
-              title="Filter holdings by today's market move"
-            >
-              <option value="ANY">Any move</option>
-              <option value="GAIN">▲ Gainers</option>
-              <option value="LOSS">▼ Losers</option>
-              <option value="FLAT">— Unchanged</option>
-            </select>
-          </label>
-          <label className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-1">
-            <span className="text-[10px] font-semibold text-slate-500">Overall P&amp;L</span>
-            <select
-              value={activeFilters.overall}
-              onChange={(event) =>
-                setPerformanceFilters((current) => ({
-                  ...current,
-                  [portfolioMarket]: {
-                    ...current[portfolioMarket],
-                    overall: event.target.value as OverallPerformanceFilter,
-                  },
-                }))
-              }
-              className="h-6 min-w-0 w-full rounded border border-slate-300 bg-white px-1 text-[10px] font-medium text-slate-700 outline-none focus:border-[#217346]"
-              title="Filter holdings by total gain or loss since purchase"
-            >
-              <option value="ANY">Any return</option>
-              <option value="GAIN">▲ In profit</option>
-              <option value="LOSS">▼ In loss</option>
-              <option value="FLAT">— Breakeven</option>
-            </select>
-          </label>
-          <span className="rounded bg-white px-2 py-1 text-[10px] font-semibold tabular-nums text-slate-500">
-            {visibleRows.length}/{marketRows.length}
-          </span>
+        </div>
+      </div>
+
+      {/* Filter bar */}
+      <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[#d1d1d1] bg-[#fafafa] px-2 py-0.5 text-[10.5px]">
+
+        <FilterGroup
+          label="Day"
+          value={dayFilter}
+          onChange={setDayFilter}
+          accent={accent}
+        />
+        <FilterGroup
+          label="Overall"
+          value={totalFilter}
+          onChange={setTotalFilter}
+          accent={accent}
+        />
+
+        <div className="mx-0.5 h-4 w-px shrink-0 bg-slate-300" />
+
+        {sortBy ? (
           <button
-            type="button"
-            disabled={
-              activeFilters.day === "ANY" && activeFilters.overall === "ANY"
-            }
-            onClick={() =>
-              setPerformanceFilters((current) => ({
-                ...current,
-                [portfolioMarket]: { ...DEFAULT_PERFORMANCE_FILTERS },
-              }))
-            }
-            className="h-6 rounded px-1.5 text-[10px] font-semibold text-[#217346] hover:bg-emerald-100 disabled:text-slate-300 disabled:hover:bg-transparent"
+            onClick={() => setSortBy(null)}
+            title="Clear sorting"
+            className="flex shrink-0 items-center gap-1 rounded border border-slate-400 bg-white px-1.5 py-0.5 font-semibold text-slate-700 hover:bg-slate-100"
           >
-            Reset
+            Sorted by{" "}
+            <span className={accent.text}>
+              {COLS.find((c) => c.key === sortBy.key)?.label ?? sortBy.key}
+            </span>
+            {sortBy.dir === "asc" ? "↑" : "↓"}
+            <span className="text-slate-400">✕</span>
           </button>
-        </div>
-        <ExportWorkbookButton onStatus={setStatus} />
-        <ImportWorkbookButton onStatus={setStatus} />
-        <div className="ml-auto hidden whitespace-nowrap text-[10px] text-slate-500 2xl:block">
-          {lastUpdated
-            ? `Prices updated ${lastUpdated.toLocaleTimeString()}`
-            : "Prices not loaded yet"}
-          {" · auto-refresh 60s"}
-        </div>
+        ) : (
+          <span className="shrink-0 text-slate-400">Click any column header to sort</span>
+        )}
+
+        {/* Quick presets */}
+        <div className="mx-0.5 hidden h-4 w-px shrink-0 bg-slate-300 lg:block" />
+        <button
+          onClick={() => {
+            setDayFilter("gain");
+            setTotalFilter("all");
+            setSortBy({ key: "dayChangePct", dir: "desc" });
+          }}
+          className="hidden shrink-0 rounded border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-100 lg:block"
+          title="Today's gainers, best first"
+        >
+          ▲ Winners
+        </button>
+        <button
+          onClick={() => {
+            setDayFilter("loss");
+            setTotalFilter("all");
+            setSortBy({ key: "dayChangePct", dir: "asc" });
+          }}
+          className="hidden shrink-0 rounded border border-rose-300 bg-rose-50 px-1.5 py-0.5 font-semibold text-rose-700 hover:bg-rose-100 lg:block"
+          title="Today's losers, worst first"
+        >
+          ▼ Losers
+        </button>
+        <button
+          onClick={() => {
+            setDayFilter("all");
+            setTotalFilter("loss");
+            setSortBy({ key: "gain", dir: "asc" });
+          }}
+          className="hidden shrink-0 rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-700 hover:bg-amber-100 lg:block"
+          title="Positions currently underwater, worst first"
+        >
+          ⚠ Underwater
+        </button>
+
+        {filtersActive && (
+          <button
+            onClick={() => {
+              setDayFilter("all");
+              setTotalFilter("all");
+              setSortBy(null);
+            }}
+            className="shrink-0 rounded border border-slate-400 bg-white px-1.5 py-0.5 font-semibold text-slate-600 hover:bg-slate-100"
+            title="Clear all filters"
+          >
+            ✕ Clear
+          </button>
+        )}
+
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-2 text-slate-500">
+          {filtersActive && (
+            <span className={`rounded-full px-1.5 py-0.5 font-semibold ${accent.pill}`}>
+              {matchCount}/{marketCount}
+            </span>
+          )}
+          <span className="tabular-nums">
+            <span className="text-emerald-700">{filterSummary.up} ▲</span>
+            {" · "}
+            <span className="text-rose-600">{filterSummary.down} ▼</span>
+          </span>
+        </span>
       </div>
 
       {/* Formula bar */}
       <div className="flex items-center border-b border-[#d1d1d1] bg-white">
-        <div className="flex h-7 w-16 items-center justify-center border-r border-[#d1d1d1] font-semibold text-slate-600">
+        <div className="flex h-6 w-14 shrink-0 items-center justify-center border-r border-[#d1d1d1] text-[11px] font-semibold text-slate-600">
           {selRow ? `${selCol.letter}${sel.r + 1}` : "—"}
         </div>
-        <div className="flex h-7 w-8 items-center justify-center border-r border-[#d1d1d1] italic text-slate-400">
+        <div className="flex h-6 w-7 shrink-0 items-center justify-center border-r border-[#d1d1d1] text-[11px] italic text-slate-400">
           fx
         </div>
-        <div className="flex-1 truncate px-2 text-slate-700">
+        <div className="flex-1 truncate px-2 text-[11px] text-slate-700">
           {!selCol.editable && selRow ? (
             <span className="text-slate-400">
-              {selCol.key === "holdingDays" && `=TODAY()-E${sel.r + 1}  →  `}
-              {selCol.key === "costBasis" && `=C${sel.r + 1}*D${sel.r + 1}  →  `}
-              {selCol.key === "marketValue" && `=C${sel.r + 1}*H${sel.r + 1}  →  `}
-              {selCol.key === "gain" && `=J${sel.r + 1}-G${sel.r + 1}  →  `}
-              {selCol.key === "gainPct" && `=K${sel.r + 1}/G${sel.r + 1}  →  `}
-              {selCol.key === "livePrice" && "=LIVE_PRICE()  →  "}
-              {selCol.key === "dayChangePct" && "=DAY_CHANGE()  →  "}
+              {formulaHint(selCol.key, COLS, sel.r + 1)}
             </span>
           ) : null}
           {editing ? editing.value : formulaBarValue}
@@ -1228,16 +1668,12 @@ export default function PortfolioSheet() {
       {/* Grid */}
       <div
         className="flex-1 overflow-auto bg-white"
-        onMouseDown={(event) => {
-          // The embedded Sold Shares table is an independent interactive
-          // region. Do not steal its focus for spreadsheet keyboard controls.
-          if (
-            event.target instanceof Element &&
-            event.target.closest("[data-sold-shares-section]")
-          ) {
-            return;
+        onMouseDown={(e) => {
+          // Only grab keyboard focus when the click is inside the holdings
+          // grid — clicks in the sold section below must keep their own focus.
+          if (gridRef.current?.contains(e.target as Node)) {
+            gridRef.current.focus({ preventScroll: true });
           }
-          gridRef.current?.focus();
         }}
       >
         <div
@@ -1253,75 +1689,118 @@ export default function PortfolioSheet() {
               className="sticky left-0 z-30 border-r border-[#c6c6c6] bg-[#e6e6e6]"
               style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W }}
             />
-            {activeCols.map((col, ci) => (
-              <div
-                key={col.key}
-                className={`flex flex-col items-center justify-center border-r py-0.5 ${
-                  ci === 0
-                    ? "sticky z-30 border-r-2 border-[#a8b8ae]"
-                    : "border-[#c6c6c6]"
-                } ${
-                  sel.c === ci
-                    ? "bg-[#cde5d8] text-[#0f5132]"
-                    : ci === 0
-                      ? "bg-[#e6e6e6] text-slate-600"
-                      : "text-slate-600"
-                }`}
-                style={{
-                  width: col.width,
-                  minWidth: col.width,
-                  ...(ci === 0 ? { left: ROW_NUM_W } : {}),
-                }}
-              >
-                <div className="text-[10px] font-semibold leading-none">{col.letter}</div>
-                <div className="text-[11px] font-semibold leading-tight">
-                  {col.label}
-                  {!col.editable && (
-                    <span className="ml-0.5 text-[9px] text-slate-400">ƒ</span>
-                  )}
+            {COLS.map((col, ci) => {
+              const sorted = sortBy?.key === col.key;
+              const isDragging = dragCol === col.key;
+              const isTarget = dropCol === col.key && dragCol !== col.key;
+              return (
+                <div
+                  key={col.key}
+                  draggable={ci > 0}
+                  onDragStart={(e) => {
+                    if (ci === 0) return;
+                    setDragCol(col.key);
+                    e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(e) => {
+                    if (ci === 0 || !dragCol) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dropCol !== col.key) setDropCol(col.key);
+                  }}
+                  onDragLeave={() => setDropCol((d) => (d === col.key ? null : d))}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragCol && ci > 0) moveColumn(dragCol, col.key);
+                    setDragCol(null);
+                    setDropCol(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragCol(null);
+                    setDropCol(null);
+                  }}
+                  onClick={() => toggleSort(col.key)}
+                  title={`Click to sort by ${col.label}${
+                    ci > 0 ? " · drag to reorder" : ""
+                  }`}
+                  className={`group relative flex select-none flex-col items-center justify-center border-r py-0.5 ${
+                    ci > 0 ? "cursor-pointer" : "cursor-pointer"
+                  } ${
+                    ci === 0
+                      ? "sticky z-30 border-r-2 border-[#a8b8ae]"
+                      : "border-[#c6c6c6]"
+                  } ${
+                    sorted
+                      ? accent.head
+                      : sel.c === ci
+                        ? accent.head
+                        : ci === 0
+                          ? "bg-[#e6e6e6] text-slate-600"
+                          : "text-slate-600 hover:bg-[#dcdcdc]"
+                  } ${isDragging ? "opacity-40" : ""} ${
+                    isTarget ? "ring-2 ring-inset ring-blue-500" : ""
+                  }`}
+                  style={{
+                    width: col.width,
+                    minWidth: col.width,
+                    ...(ci === 0 ? { left: ROW_NUM_W } : {}),
+                  }}
+                >
+                  <div className="flex items-center gap-0.5 text-[10px] font-semibold leading-none">
+                    {ci > 0 && (
+                      <span className="text-[8px] text-slate-400" title="Drag to reorder">
+                        ⠿
+                      </span>
+                    )}
+                    {col.letter}
+                  </div>
+                  <div className="flex items-center gap-0.5 text-[11px] font-semibold leading-tight">
+                    <span className="truncate">{col.label}</span>
+                    {!col.editable && (
+                      <span className="text-[9px] text-slate-400">ƒ</span>
+                    )}
+                    <span
+                      className={`text-[9px] ${
+                        sorted ? "" : "text-slate-300 opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      {sorted ? (sortBy?.dir === "asc" ? "▲" : "▼") : "⇅"}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Data rows */}
           {loading ? (
             <div className="p-6 text-slate-500">Loading portfolio…</div>
-          ) : visibleRows.length === 0 ? (
-            <div className="p-8 text-center text-slate-500">
-              <div className="mb-1 text-xl">
-                {marketRows.length > 0
-                  ? "🔎"
-                  : portfolioMarket === "INDIA"
-                    ? "🇮🇳"
-                    : "🇺🇸"}
-              </div>
-              {marketRows.length > 0 ? (
+          ) : visibleRows.length === 0 && rows.length > 0 ? (
+            <div className="p-6 text-slate-500">
+              {filtersActive ? (
                 <>
-                  No holdings match the selected Today and Overall P&amp;L filters.{" "}
+                  No holdings match the current filter.{" "}
                   <button
-                    type="button"
-                    onClick={() =>
-                      setPerformanceFilters((current) => ({
-                        ...current,
-                        [portfolioMarket]: { ...DEFAULT_PERFORMANCE_FILTERS },
-                      }))
-                    }
-                    className="font-semibold text-[#217346] underline underline-offset-2"
+                    onClick={() => {
+                      setDayFilter("all");
+                      setTotalFilter("all");
+                      setSortBy(null);
+                    }}
+                    className="font-semibold text-slate-700 underline hover:no-underline"
                   >
-                    Reset filters
+                    Clear filters
                   </button>
                 </>
               ) : (
                 <>
-                  No {portfolioMarket === "INDIA" ? "Indian" : "US"} holdings yet.
-                  Use <strong>Add Row</strong> below to customize this portfolio.
+                  No {isIndia ? "Indian (NSE/BSE)" : "US-market"} holdings yet — add
+                  one below{isIndia ? " (e.g. RELIANCE.NS)" : " (e.g. AAPL)"}.
                 </>
               )}
             </div>
           ) : (
             visibleRows.map((row, ri) => {
-              const q = quotes[quoteSymbolFor(row)];
+              const q = quotes[row.symbol.toUpperCase()];
               const comp = computeRow(row, q);
               const exch = exchangeOf(row.symbol, q);
               const longTerm = isLongTerm(row.buyDate);
@@ -1360,7 +1839,7 @@ export default function PortfolioSheet() {
                   >
                     {ri + 1}
                   </div>
-                  {activeCols.map((col, ci) => {
+                  {COLS.map((col, ci) => {
                     const isSel = sel.r === ri && sel.c === ci;
                     const isEditing = editing && editing.r === ri && editing.c === ci;
                     let text = displayValue(row, q, col.key);
@@ -1453,15 +1932,17 @@ export default function PortfolioSheet() {
                                 {exch}
                               </span>
                             )}
-                            {col.key === "holdingDays" && held !== null && (
+                            {col.key === "held" && held !== null && (
                               <span
-                                className={`ml-1 shrink-0 rounded px-1 text-[9px] font-bold leading-4 text-white ${
-                                  longTerm ? "bg-[#217346]" : "bg-amber-500"
+                                className={`ml-1 shrink-0 rounded px-1 text-[9px] font-bold leading-4 ${
+                                  longTerm
+                                    ? "bg-[#217346] text-white"
+                                    : "bg-slate-200 text-slate-600"
                                 }`}
                                 title={
                                   longTerm
-                                    ? `Long-term holding: ${held.toLocaleString("en-US")} days`
-                                    : `Short-term holding: ${held.toLocaleString("en-US")} days`
+                                    ? `Long-term: held ${held} days (> 1 year)`
+                                    : `Short-term: held ${held} days`
                                 }
                               >
                                 {longTerm ? "LT" : "ST"}
@@ -1493,433 +1974,191 @@ export default function PortfolioSheet() {
             </div>
           )}
 
-          {/* One native-currency total for this independent portfolio */}
+          {/* Totals rows: native per-market subtotals + converted grand total */}
           {!loading && visibleRows.length > 0 && (
-            <div className="flex border-t-2 border-[#217346] bg-[#d9ede2] font-semibold">
-              <div
-                className="sticky left-0 z-30 flex items-center justify-center border-r border-[#c6c6c6] bg-[#cde5d8] text-[10px] text-[#0f5132]"
-                style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W, height: 28 }}
-              >
-                Σ
-              </div>
-              {activeCols.map((col, ci) => {
-                let text = "";
-                let cls = "text-[#0f5132]";
-                if (col.key === "symbol") text = "TOTAL";
-                else if (col.key === "name") {
-                  text = `${portfolioMarket === "INDIA" ? "🇮🇳 India" : "🇺🇸 US"} Portfolio · ${baseCcy}`;
-                  cls = "text-[#0f5132] font-normal text-[11px]";
-                } else if (col.key === "costBasis")
-                  text = fmtMoney(totals.cost, baseCcy);
-                else if (col.key === "marketValue")
-                  text = totals.value !== null
-                    ? fmtMoney(totals.value, baseCcy)
-                    : "";
-                else if (col.key === "gain") {
-                  text = totals.gain !== null
-                    ? fmtMoney(totals.gain, baseCcy)
-                    : "";
-                  cls =
-                    totals.gain !== null && totals.gain < 0
-                      ? "text-red-600"
-                      : "text-emerald-700";
-                } else if (col.key === "gainPct") {
-                  text = fmtPct(totals.gainPct);
-                  cls =
-                    totals.gainPct !== null && totals.gainPct < 0
-                      ? "text-red-600"
-                      : "text-emerald-700";
-                }
-                return (
+            <div className="z-10 border-t-2 border-[#217346]">
+              {(
+                [
+                  // Per-market subtotals in NATIVE currency (only when mixed).
+                  ...(totals.mixed
+                    ? ([
+                        {
+                          rowKey: "us",
+                          gutter: "Σ$",
+                          label: "SUB US",
+                          desc: `🇺🇸 ${totals.usd.count} US holding${totals.usd.count === 1 ? "" : "s"}, in USD`,
+                          t: totals.usd,
+                          ccy: "USD" as const,
+                          strong: false,
+                        },
+                        {
+                          rowKey: "in",
+                          gutter: "Σ₹",
+                          label: "SUB IN",
+                          desc: `🇮🇳 ${totals.inr.count} Indian holding${totals.inr.count === 1 ? "" : "s"}, in INR`,
+                          t: totals.inr,
+                          ccy: "INR" as const,
+                          strong: false,
+                        },
+                      ] as const)
+                    : []),
+                  {
+                    rowKey: "grand",
+                    gutter: "Σ",
+                    label: "TOTAL",
+                    desc: totals.mixed
+                      ? totals.fxPending
+                        ? "combined — waiting for USD/INR rate…"
+                        : `combined in ${baseCcy} @ ₹${fxUsdInr?.toFixed(2)}/USD`
+                      : `${isIndia ? "🇮🇳 Indian market, in INR" : "🇺🇸 US market, in USD"}${
+                          filtersActive ? " — filtered subset" : ""
+                        }`,
+                    t: totals.mixed
+                      ? {
+                          cost: totals.cost,
+                          value: totals.value,
+                          gain: totals.gain,
+                          gainPct: totals.gainPct,
+                        }
+                      : totals.inr.count > 0 && totals.usd.count === 0
+                        ? totals.inr
+                        : totals.usd,
+                    ccy:
+                      totals.mixed
+                        ? baseCcy
+                        : totals.inr.count > 0 && totals.usd.count === 0
+                          ? ("INR" as const)
+                          : ("USD" as const),
+                    strong: true,
+                  },
+                ] as Array<{
+                  rowKey: string;
+                  gutter: string;
+                  label: string;
+                  desc: string;
+                  t: { cost: number; value: number | null; gain: number | null; gainPct: number | null };
+                  ccy: string;
+                  strong: boolean;
+                }>
+              ).map((tr) => (
+                <div
+                  key={tr.rowKey}
+                  className={`flex font-semibold ${
+                    tr.strong
+                      ? "border-t border-[#9fceb4] bg-[#d9ede2]"
+                      : "bg-[#eef7f2]"
+                  }`}
+                >
                   <div
-                    key={col.key}
-                    className={`flex items-center px-1.5 tabular-nums ${
-                      ci === 0
-                        ? "sticky z-30 border-r-2 border-[#a8b8ae] bg-[#d9ede2]"
-                        : "border-r border-[#cde5d8]"
-                    } ${
-                      col.align === "right" ? "justify-end" : "justify-start"
-                    } ${cls}`}
-                    style={{
-                      width: col.width,
-                      minWidth: col.width,
-                      height: 28,
-                      ...(ci === 0 ? { left: ROW_NUM_W } : {}),
-                    }}
+                    className="sticky left-0 z-30 flex items-center justify-center border-r border-[#c6c6c6] bg-[#cde5d8] text-[10px] text-[#0f5132]"
+                    style={{ width: ROW_NUM_W, minWidth: ROW_NUM_W, height: 26 }}
                   >
-                    <span className="truncate">{text}</span>
+                    {tr.gutter}
                   </div>
-                );
-              })}
+                  {COLS.map((col, ci) => {
+                    const hideMoney = tr.rowKey === "grand" && totals.fxPending;
+                    let text = "";
+                    let cls = "text-[#0f5132]";
+                    if (col.key === "symbol") text = tr.label;
+                    else if (col.key === "name") {
+                      text = tr.desc;
+                      cls = "text-[#0f5132] font-normal text-[11px]";
+                    } else if (col.key === "costBasis")
+                      text = hideMoney ? "…" : fmtMoney(tr.t.cost, tr.ccy);
+                    else if (col.key === "marketValue")
+                      text = hideMoney
+                        ? "…"
+                        : tr.t.value !== null
+                          ? fmtMoney(tr.t.value, tr.ccy)
+                          : "";
+                    else if (col.key === "gain") {
+                      text = hideMoney
+                        ? "…"
+                        : tr.t.gain !== null
+                          ? fmtMoney(tr.t.gain, tr.ccy)
+                          : "";
+                      cls =
+                        tr.t.gain !== null && tr.t.gain < 0
+                          ? "text-red-600"
+                          : "text-emerald-700";
+                    } else if (col.key === "gainPct") {
+                      text = hideMoney ? "…" : fmtPct(tr.t.gainPct);
+                      cls =
+                        tr.t.gainPct !== null && tr.t.gainPct < 0
+                          ? "text-red-600"
+                          : "text-emerald-700";
+                    }
+                    return (
+                      <div
+                        key={col.key}
+                        className={`flex items-center px-1.5 tabular-nums ${
+                          ci === 0
+                            ? `sticky z-30 border-r-2 border-[#a8b8ae] ${
+                                tr.strong ? "bg-[#d9ede2]" : "bg-[#eef7f2]"
+                              }`
+                            : "border-r border-[#cde5d8]"
+                        } ${
+                          col.align === "right" ? "justify-end" : "justify-start"
+                        } ${cls}`}
+                        style={{
+                          width: col.width,
+                          minWidth: col.width,
+                          height: 26,
+                          ...(ci === 0 ? { left: ROW_NUM_W } : {}),
+                        }}
+                      >
+                        <span className="truncate">{text}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </div>
-        <PortfolioSoldSection />
+
+        {/* Sold shares for this market, directly below the holdings table */}
+        {renderSoldSection?.(restoreSale, lookupHolding)}
       </div>
 
+      <SellDialog
+        request={sellReq}
+        onCancel={() => setSellReq(null)}
+        onConfirm={confirmSell}
+      />
+
+      <ColumnSettings
+        open={colsOpen}
+        market={market}
+        config={config}
+        onClose={() => setColsOpen(false)}
+        onSave={saveConfig}
+      />
+
       {/* Status bar */}
-      <div className="flex items-center gap-4 border-t border-[#d1d1d1] bg-[#217346] px-3 py-1 text-[11px] text-white">
-        <span>{status}</span>
-        <span className="flex items-center gap-1">
+      <div
+        className={`flex items-center gap-2 overflow-x-auto whitespace-nowrap border-t border-[#d1d1d1] px-2 py-0.5 text-[10.5px] text-white lg:gap-3 ${
+          isIndia ? "bg-[#b45309]" : "bg-[#217346]"
+        }`}
+      >
+        <span className="truncate">{status}</span>
+        <span className="hidden items-center gap-1 xl:flex">
           <span className="inline-block h-3 w-3 rounded-sm border border-white/40 bg-[#e7f6ed]" />
           Long-term (held &gt; 1 yr)
         </span>
-        <div className="ml-auto flex items-center gap-1">
-          <button
-            onClick={() => openSheet("us")}
-            className={`rounded-t px-4 py-1 ${
-              portfolioMarket === "US"
-                ? "bg-white font-semibold text-[#17447d]"
-                : "bg-white/15 hover:bg-white/25"
-            }`}
-          >
-            🇺🇸 US Portfolio
-          </button>
-          <button
-            onClick={() => openSheet("india")}
-            className={`rounded-t px-4 py-1 ${
-              portfolioMarket === "INDIA"
-                ? "bg-white font-semibold text-[#a34f12]"
-                : "bg-white/15 hover:bg-white/25"
-            }`}
-          >
-            🇮🇳 India Portfolio
-          </button>
-        </div>
-        <span>
-          {visibleRows.length} holding{visibleRows.length === 1 ? "" : "s"}
+        <span className="ml-auto shrink-0">
+          {filtersActive
+            ? `${matchCount}/${marketCount} holdings (filtered)`
+            : `${matchCount} holding${matchCount === 1 ? "" : "s"}`}
+          {soldCount > 0 && ` · ${soldCount} sold`}
         </span>
+        <span className="hidden xl:inline">
+          {isIndia
+            ? "Type RELIANCE or RELIANCE.NS · .BO for BSE · Enter ↵ next row"
+            : "Type a US ticker e.g. AAPL · Enter ↵ next row · Tab → next column"}
+        </span>
+        {tabBar}
       </div>
-
-      {fieldDraft && (
-        <div
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Customize portfolio fields"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !savingFields) {
-              setFieldDraft(null);
-            }
-          }}
-        >
-          <div className="flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-white shadow-2xl">
-            <div
-              className={`flex items-center px-5 py-3 text-white ${
-                portfolioMarket === "INDIA" ? "bg-[#a34f12]" : "bg-[#17447d]"
-              }`}
-            >
-              <div>
-                <h2 className="text-base font-semibold">
-                  Customize {portfolioMarket === "INDIA" ? "India" : "US"} Portfolio Fields
-                </h2>
-                <p className="text-[10px] text-white/75">
-                  This layout applies only to this portfolio table
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setFieldDraft(null)}
-                disabled={savingFields}
-                className="ml-auto rounded px-2 text-xl hover:bg-white/10 disabled:opacity-50"
-                aria-label="Close field customizer"
-              >
-                ×
-              </button>
-            </div>
-
-            <div className="overflow-y-auto p-4">
-              <div className="mb-3 grid grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)] gap-2 px-2 text-[9px] font-bold uppercase tracking-wide text-slate-500">
-                <span>Visible</span>
-                <span>Default field</span>
-                <span>Custom heading</span>
-              </div>
-              <div className="space-y-1">
-                {COLS.map((column) => {
-                  const visible =
-                    column.key === "symbol" ||
-                    !fieldDraft.hiddenColumns.includes(column.key);
-                  return (
-                    <div
-                      key={column.key}
-                      className={`grid grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-2 rounded-lg border px-2 py-1.5 ${
-                        visible
-                          ? "border-emerald-100 bg-emerald-50/40"
-                          : "border-slate-200 bg-slate-50 opacity-70"
-                      }`}
-                    >
-                      <label className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-600">
-                        <input
-                          type="checkbox"
-                          checked={visible}
-                          disabled={column.key === "symbol"}
-                          onChange={(event) =>
-                            setFieldDraft((draft) => {
-                              if (!draft) return draft;
-                              return {
-                                ...draft,
-                                hiddenColumns: event.target.checked
-                                  ? draft.hiddenColumns.filter(
-                                      (key) => key !== column.key
-                                    )
-                                  : Array.from(
-                                      new Set([
-                                        ...draft.hiddenColumns,
-                                        column.key,
-                                      ])
-                                    ),
-                              };
-                            })
-                          }
-                          className="accent-[#217346]"
-                        />
-                        {column.key === "symbol" ? "Required" : "Show"}
-                      </label>
-                      <div>
-                        <div className="text-xs font-semibold text-slate-700">
-                          {column.label}
-                        </div>
-                        <div className="text-[9px] text-slate-400">
-                          Column {column.letter} · {column.editable ? "editable" : "calculated"}
-                        </div>
-                      </div>
-                      <div className="flex min-w-0 items-center gap-1">
-                        <input
-                          value={fieldDraft.columnLabels[column.key] ?? ""}
-                          onChange={(event) =>
-                            setFieldDraft((draft) =>
-                              draft
-                                ? {
-                                    ...draft,
-                                    columnLabels: {
-                                      ...draft.columnLabels,
-                                      [column.key]: event.target.value,
-                                    },
-                                  }
-                                : draft
-                            )
-                          }
-                          maxLength={30}
-                          placeholder={column.label}
-                          className="h-8 min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 text-xs outline-none focus:border-[#217346]"
-                        />
-                        {fieldDraft.columnLabels[column.key] && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setFieldDraft((draft) => {
-                                if (!draft) return draft;
-                                const labels = { ...draft.columnLabels };
-                                delete labels[column.key];
-                                return { ...draft, columnLabels: labels };
-                              })
-                            }
-                            className="h-8 rounded px-2 text-xs text-slate-400 hover:bg-slate-200 hover:text-slate-700"
-                            title="Use default heading"
-                          >
-                            ↺
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3">
-              <span className="text-[10px] text-slate-500">
-                {COLS.length - fieldDraft.hiddenColumns.length} of {COLS.length} fields visible
-              </span>
-              <button
-                type="button"
-                onClick={resetFieldCustomizer}
-                disabled={savingFields}
-                className="ml-auto rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
-              >
-                Reset {portfolioMarket === "INDIA" ? "India" : "US"} Fields
-              </button>
-              <button
-                type="button"
-                onClick={() => setFieldDraft(null)}
-                disabled={savingFields}
-                className="rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={saveFieldCustomizer}
-                disabled={savingFields}
-                className="rounded bg-[#217346] px-4 py-2 text-xs font-semibold text-white hover:bg-[#185b38] disabled:opacity-50"
-              >
-                {savingFields ? "Saving…" : "Save Field Layout"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {saleDraft && selRow && (
-        <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/45 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Record share sale"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !recordingSale) setSaleDraft(null);
-          }}
-        >
-          <div className="w-full max-w-lg overflow-hidden rounded-lg bg-white shadow-2xl">
-            <div className="flex items-center bg-[#217346] px-5 py-3 text-white">
-              <div>
-                <div className="text-base font-semibold">Record Sale — {selRow.symbol}</div>
-                <div className="text-[11px] text-emerald-100">
-                  This creates a record in the Sold Shares table below
-                </div>
-              </div>
-              <button
-                onClick={() => setSaleDraft(null)}
-                disabled={recordingSale}
-                className="ml-auto rounded px-2 py-1 text-lg hover:bg-white/15 disabled:opacity-50"
-                aria-label="Close"
-              >
-                ×
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 p-5">
-              <div className="col-span-2 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <strong>{selRow.name || selQuote?.shortName || selRow.symbol}</strong>
-                <span className="ml-2 text-emerald-700">
-                  Active quantity: {fmtQty(num(selRow.quantity))} · Average cost:{" "}
-                  {fmtMoney(num(selRow.buyPrice), currencyOf(selRow, selQuote))}
-                </span>
-              </div>
-
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Quantity sold</span>
-                <input
-                  autoFocus
-                  value={saleDraft.quantity}
-                  inputMode="decimal"
-                  onChange={(event) =>
-                    setSaleDraft((draft) =>
-                      draft ? { ...draft, quantity: event.target.value } : draft
-                    )
-                  }
-                  className="w-full rounded border border-slate-300 px-3 py-2 outline-none focus:border-[#217346] focus:ring-1 focus:ring-[#217346]"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">
-                  Sell price ({currencyOf(selRow, selQuote)})
-                </span>
-                <input
-                  value={saleDraft.sellPrice}
-                  inputMode="decimal"
-                  onChange={(event) =>
-                    setSaleDraft((draft) =>
-                      draft ? { ...draft, sellPrice: event.target.value } : draft
-                    )
-                  }
-                  className="w-full rounded border border-slate-300 px-3 py-2 outline-none focus:border-[#217346] focus:ring-1 focus:ring-[#217346]"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Sell date</span>
-                <input
-                  type="date"
-                  value={saleDraft.sellDate}
-                  onChange={(event) =>
-                    setSaleDraft((draft) =>
-                      draft ? { ...draft, sellDate: event.target.value } : draft
-                    )
-                  }
-                  className="w-full rounded border border-slate-300 px-3 py-2 outline-none focus:border-[#217346] focus:ring-1 focus:ring-[#217346]"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Notes</span>
-                <input
-                  value={saleDraft.notes}
-                  placeholder="Broker, reason, fees…"
-                  onChange={(event) =>
-                    setSaleDraft((draft) =>
-                      draft ? { ...draft, notes: event.target.value } : draft
-                    )
-                  }
-                  className="w-full rounded border border-slate-300 px-3 py-2 outline-none focus:border-[#217346] focus:ring-1 focus:ring-[#217346]"
-                />
-              </label>
-
-              <div className="col-span-2 grid grid-cols-3 gap-2 rounded bg-slate-100 p-3 text-center">
-                {(() => {
-                  const ccy = currencyOf(selRow, selQuote);
-                  const quantity = num(saleDraft.quantity);
-                  const proceeds = quantity * num(saleDraft.sellPrice);
-                  const cost = quantity * num(selRow.buyPrice);
-                  const gain = proceeds - cost;
-                  return (
-                    <>
-                      <div>
-                        <div className="text-[10px] uppercase text-slate-500">Cost basis</div>
-                        <div className="font-semibold tabular-nums">{fmtMoney(cost, ccy)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] uppercase text-slate-500">Proceeds</div>
-                        <div className="font-semibold tabular-nums">{fmtMoney(proceeds, ccy)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] uppercase text-slate-500">Realized P&L</div>
-                        <div
-                          className={`font-bold tabular-nums ${
-                            gain >= 0 ? "text-emerald-700" : "text-red-600"
-                          }`}
-                        >
-                          {fmtMoney(gain, ccy)}
-                        </div>
-                      </div>
-                    </>
-                  );
-                })()}
-              </div>
-
-              {saleError && (
-                <div className="col-span-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                  {saleError}
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-5 py-3">
-              <span className="text-[11px] text-slate-500">
-                {num(saleDraft.quantity) < num(selRow.quantity)
-                  ? `Partial sale — ${fmtQty(
-                      num(selRow.quantity) - num(saleDraft.quantity)
-                    )} shares will remain active`
-                  : "Full sale — this row will leave the active Portfolio"}
-              </span>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setSaleDraft(null)}
-                  disabled={recordingSale}
-                  className="rounded border border-slate-300 bg-white px-4 py-2 font-medium hover:bg-slate-100 disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={recordSale}
-                  disabled={recordingSale}
-                  className="rounded bg-[#217346] px-4 py-2 font-semibold text-white hover:bg-[#185b38] disabled:opacity-50"
-                >
-                  {recordingSale ? "Recording…" : "Confirm Sale"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

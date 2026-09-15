@@ -16,10 +16,14 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     }
     const body = await req.json().catch(() => ({}));
 
-    const updates: Record<string, string | null> = {};
+    const updates: Record<string, string | null | Record<string, string>> = {};
+    if (body.custom && typeof body.custom === "object")
+      updates.custom = body.custom as Record<string, string>;
+    if (typeof body.market === "string") {
+      const m = body.market.toUpperCase();
+      if (m === "USD" || m === "INR") updates.market = m;
+    }
     if (typeof body.symbol === "string") updates.symbol = body.symbol.toUpperCase();
-    if (body.market === "US" || body.market === "INDIA")
-      updates.market = body.market;
     if (typeof body.name === "string") updates.name = body.name;
     if (body.quantity !== undefined) updates.quantity = String(body.quantity || 0);
     if (body.buyPrice !== undefined) updates.buyPrice = String(body.buyPrice || 0);

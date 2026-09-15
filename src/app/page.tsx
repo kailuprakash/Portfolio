@@ -1,5 +1,5 @@
-import PortfolioWorkbook from "@/components/PortfolioWorkbook";
+import Workbook from "@/components/Workbook";
 
 export default function Home() {
-  return <PortfolioWorkbook />;
+  return <Workbook />;
 }
