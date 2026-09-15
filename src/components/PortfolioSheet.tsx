@@ -444,6 +444,10 @@ export default function PortfolioSheet({
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [sel, setSel] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
+  /** Anchor of a multi-cell range; null when only one cell is selected. */
+  const [anchor, setAnchor] = useState<{ r: number; c: number } | null>(null);
+  const [dragSel, setDragSel] = useState(false);
+  const [clipNote, setClipNote] = useState("");
   const [editing, setEditing] = useState<{ r: number; c: number; value: string } | null>(null);
   const [status, setStatus] = useState<string>("Ready");
   // This sheet shows exactly one market; the tab decides which.
@@ -1056,6 +1060,196 @@ export default function PortfolioSheet({
     }
   }, [refreshQuotes, market]);
 
+  /** Normalised bounds of the current selection rectangle. */
+  const range = useMemo(() => {
+    const a = anchor ?? sel;
+    return {
+      r1: Math.min(a.r, sel.r),
+      r2: Math.max(a.r, sel.r),
+      c1: Math.min(a.c, sel.c),
+      c2: Math.max(a.c, sel.c),
+    };
+  }, [anchor, sel]);
+
+  const inRange = useCallback(
+    (r: number, c: number) =>
+      r >= range.r1 && r <= range.r2 && c >= range.c1 && c <= range.c2,
+    [range]
+  );
+
+  const rangeCount =
+    (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1);
+
+  /** Copy the selected rectangle to the clipboard as TSV (Excel-friendly). */
+  const copyRange = useCallback(async () => {
+    const lines: string[] = [];
+    for (let r = range.r1; r <= range.r2; r++) {
+      const row = visibleRef.current[r];
+      if (!row) continue;
+      const q = quotes[row.symbol.toUpperCase()];
+      const cells: string[] = [];
+      for (let c = range.c1; c <= range.c2; c++) {
+        const col = COLS[c];
+        if (!col) continue;
+        // Copy raw values for editable cells so round-tripping works;
+        // computed cells copy their displayed text.
+        cells.push(
+          col.editable
+            ? rawEditValue(row, col.key)
+            : displayValue(row, q, col.key)
+        );
+      }
+      lines.push(cells.join("\t"));
+    }
+    const tsv = lines.join("\n");
+    try {
+      await navigator.clipboard.writeText(tsv);
+      setClipNote(`Copied ${rangeCount} cell${rangeCount === 1 ? "" : "s"}`);
+      setTimeout(() => setClipNote(""), 2000);
+    } catch {
+      setStatus("Copy failed — clipboard unavailable");
+    }
+  }, [range, rangeCount, quotes, COLS]);
+
+  /**
+   * Paste TSV/CSV from Excel starting at the selected cell. Creates new rows
+   * as needed and writes every affected cell to the database.
+   */
+  const pasteFrom = useCallback(
+    async (text: string) => {
+      const grid = text
+        .replace(/\r\n?/g, "\n")
+        .replace(/\n$/, "")
+        .split("\n")
+        .map((line) => (line.includes("\t") ? line.split("\t") : line.split(/\s*,\s*/)));
+      if (grid.length === 0) return;
+
+      const startR = range.r1;
+      const startC = range.c1;
+      setStatus("Pasting…");
+
+      // Rows that already exist and will be updated in place.
+      const targets: (HoldingRow | null)[] = [];
+      for (let i = 0; i < grid.length; i++) {
+        targets.push(visibleRef.current[startR + i] ?? null);
+      }
+
+      // Create any rows the paste needs beyond the end of the sheet.
+      const needed = targets.filter((t) => t === null).length;
+      const created: HoldingRow[] = [];
+      for (let i = 0; i < needed; i++) {
+        try {
+          const res = await fetch("/api/holdings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              market,
+              symbol: "",
+              name: "",
+              quantity: 0,
+              buyPrice: 0,
+            }),
+          });
+          if (res.ok) created.push(await res.json());
+        } catch {
+          /* stop creating on failure */
+        }
+      }
+      if (created.length) setRows((prev) => [...prev, ...created]);
+
+      let ci = 0;
+      const resolved = targets.map((t) => t ?? created[ci++] ?? null);
+      const symbolsToQuote: string[] = [];
+      const updates: { row: HoldingRow; patch: Record<string, unknown> }[] = [];
+
+      grid.forEach((cells, ri) => {
+        const row = resolved[ri];
+        if (!row) return;
+        const patch: Record<string, unknown> = {};
+        const custom: Record<string, string> = { ...(row.custom ?? {}) };
+        let touchedCustom = false;
+
+        cells.forEach((raw, cj) => {
+          const col = COLS[startC + cj];
+          if (!col || !col.editable) return; // skip computed columns
+          const value = raw.trim();
+          if (!(col.key in BUILTIN_META)) {
+            custom[col.key] = value;
+            touchedCustom = true;
+            return;
+          }
+          switch (col.key) {
+            case "symbol": {
+              const sym = normaliseSymbol(value, market);
+              patch.symbol = sym;
+              if (sym) symbolsToQuote.push(sym);
+              break;
+            }
+            case "name":
+              patch.name = value;
+              break;
+            case "quantity":
+              patch.quantity = num(value);
+              break;
+            case "buyPrice":
+              patch.buyPrice = num(value);
+              break;
+            case "buyDate": {
+              const d = value ? new Date(value) : null;
+              patch.buyDate =
+                value && d && !isNaN(d.getTime())
+                  ? d.toISOString().slice(0, 10)
+                  : null;
+              break;
+            }
+            case "notes":
+              patch.notes = value;
+              break;
+          }
+        });
+        if (touchedCustom) patch.custom = custom;
+        if (Object.keys(patch).length) updates.push({ row, patch });
+      });
+
+      // Optimistic local update.
+      setRows((prev) =>
+        prev.map((r) => {
+          const u = updates.find((x) => x.row.id === r.id);
+          if (!u) return r;
+          const n = { ...r };
+          const p = u.patch;
+          if (typeof p.symbol === "string") n.symbol = p.symbol;
+          if (typeof p.name === "string") n.name = p.name;
+          if (p.quantity !== undefined) n.quantity = String(p.quantity);
+          if (p.buyPrice !== undefined) n.buyPrice = String(p.buyPrice);
+          if (p.buyDate !== undefined) n.buyDate = p.buyDate as string | null;
+          if (typeof p.notes === "string") n.notes = p.notes;
+          if (p.custom) n.custom = p.custom as Record<string, string>;
+          return n;
+        })
+      );
+
+      await Promise.all(
+        updates.map((u) =>
+          fetch(`/api/holdings/${u.row.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(u.patch),
+          }).catch(() => null)
+        )
+      );
+
+      if (symbolsToQuote.length) void refreshQuotes(symbolsToQuote);
+      const cellCount = grid.reduce((a, r) => a + r.length, 0);
+      setStatus(
+        `Pasted ${cellCount} cell${cellCount === 1 ? "" : "s"} into ${
+          updates.length
+        } row${updates.length === 1 ? "" : "s"}`
+      );
+    },
+    [range, COLS, market, refreshQuotes]
+  );
+
   /** Current open position for a symbol (used by the return dialog). */
   const lookupHolding = useCallback(
     (symbol: string) => {
@@ -1149,38 +1343,128 @@ export default function PortfolioSheet({
       const maxR = visibleRows.length - 1;
       const maxC = COLS.length - 1;
       const { r, c } = sel;
+      const mod = e.ctrlKey || e.metaKey;
 
-      if (e.key === "ArrowDown") { e.preventDefault(); setSel({ r: Math.min(maxR, r + 1), c }); }
-      else if (e.key === "ArrowUp") { e.preventDefault(); setSel({ r: Math.max(0, r - 1), c }); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); setSel({ r, c: Math.min(maxC, c + 1) }); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); setSel({ r, c: Math.max(0, c - 1) }); }
+      /** Move the active cell; Shift keeps the anchor to extend a range. */
+      const go = (nr: number, nc: number) => {
+        e.preventDefault();
+        if (e.shiftKey) setAnchor((a) => a ?? { r, c });
+        else setAnchor(null);
+        setSel({ r: nr, c: nc });
+      };
+
+      // --- Clipboard -------------------------------------------------------
+      if (mod && (e.key === "c" || e.key === "C")) {
+        e.preventDefault();
+        void copyRange();
+        return;
+      }
+      if (mod && (e.key === "v" || e.key === "V")) {
+        // Let the paste event fire; it carries the clipboard payload.
+        return;
+      }
+      if (mod && (e.key === "a" || e.key === "A")) {
+        e.preventDefault();
+        setAnchor({ r: 0, c: 0 });
+        setSel({ r: maxR, c: maxC });
+        return;
+      }
+
+      // --- Navigation / range extension ------------------------------------
+      if (e.key === "ArrowDown") go(Math.min(maxR, r + 1), c);
+      else if (e.key === "ArrowUp") go(Math.max(0, r - 1), c);
+      else if (e.key === "ArrowRight") go(r, Math.min(maxC, c + 1));
+      else if (e.key === "ArrowLeft") go(r, Math.max(0, c - 1));
+      else if (e.key === "Home") go(r, 0);
+      else if (e.key === "End") go(r, maxC);
       else if (e.key === "Tab") {
         e.preventDefault();
-        if (e.shiftKey) setSel({ r, c: Math.max(0, c - 1) });
-        else setSel({ r, c: Math.min(maxC, c + 1) });
+        setAnchor(null);
+        setSel({ r, c: e.shiftKey ? Math.max(0, c - 1) : Math.min(maxC, c + 1) });
+      } else if (e.key === "Escape") {
+        setAnchor(null);
       } else if (e.key === "Enter" || e.key === "F2") {
         e.preventDefault();
+        setAnchor(null);
         startEditing(r, c);
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
-        const col = COLS[c];
-        const row = visibleRows[r];
-        if (col.editable && row) {
-          setEditing({ r, c, value: "" });
-          // Commit empty immediately
-          setTimeout(() => commitEdit("stay"), 0);
+        // Clear every editable cell in the selection.
+        const cleared: { row: HoldingRow; patch: Record<string, unknown> }[] = [];
+        for (let rr = range.r1; rr <= range.r2; rr++) {
+          const row = visibleRows[rr];
+          if (!row) continue;
+          const patch: Record<string, unknown> = {};
+          const custom = { ...(row.custom ?? {}) };
+          let touched = false;
+          for (let cc = range.c1; cc <= range.c2; cc++) {
+            const col = COLS[cc];
+            if (!col?.editable) continue;
+            if (!(col.key in BUILTIN_META)) {
+              custom[col.key] = "";
+              touched = true;
+            } else if (col.key === "symbol") patch.symbol = "";
+            else if (col.key === "name") patch.name = "";
+            else if (col.key === "quantity") patch.quantity = 0;
+            else if (col.key === "buyPrice") patch.buyPrice = 0;
+            else if (col.key === "buyDate") patch.buyDate = null;
+            else if (col.key === "notes") patch.notes = "";
+          }
+          if (touched) patch.custom = custom;
+          if (Object.keys(patch).length) cleared.push({ row, patch });
         }
-      } else if (
-        e.key.length === 1 &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey
-      ) {
+        if (!cleared.length) return;
+        setRows((prev) =>
+          prev.map((rw) => {
+            const u = cleared.find((x) => x.row.id === rw.id);
+            if (!u) return rw;
+            const n = { ...rw };
+            const p = u.patch;
+            if (p.symbol !== undefined) n.symbol = "";
+            if (p.name !== undefined) n.name = "";
+            if (p.quantity !== undefined) n.quantity = "0";
+            if (p.buyPrice !== undefined) n.buyPrice = "0";
+            if (p.buyDate !== undefined) n.buyDate = null;
+            if (p.notes !== undefined) n.notes = "";
+            if (p.custom) n.custom = p.custom as Record<string, string>;
+            return n;
+          })
+        );
+        cleared.forEach((u) =>
+          fetch(`/api/holdings/${u.row.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(u.patch),
+          }).catch(() => null)
+        );
+        setStatus(`Cleared ${cleared.length} row${cleared.length === 1 ? "" : "s"}`);
+      } else if (e.key.length === 1 && !mod && !e.altKey) {
         e.preventDefault();
+        setAnchor(null);
         startEditing(r, c, e.key);
       }
     },
-    [editing, visibleRows, sel, startEditing, commitEdit, COLS]
+    [
+      editing,
+      visibleRows,
+      sel,
+      startEditing,
+      COLS,
+      range,
+      copyRange,
+    ]
+  );
+
+  /** Native paste handler — receives Excel's TSV payload. */
+  const onGridPaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      if (editing) return;
+      const text = e.clipboardData.getData("text/plain");
+      if (!text) return;
+      e.preventDefault();
+      void pasteFrom(text);
+    },
+    [editing, pasteFrom]
   );
 
   const onInputKeyDown = useCallback(
@@ -1528,6 +1812,28 @@ export default function PortfolioSheet({
           ⬇ CSV
         </button>
         <button
+          onClick={() => void copyRange()}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Copy the selected cells (Ctrl+C) — paste into Excel"
+        >
+          ⧉ Copy
+        </button>
+        <button
+          onClick={async () => {
+            try {
+              const t = await navigator.clipboard.readText();
+              if (t) void pasteFrom(t);
+              else setStatus("Clipboard is empty");
+            } catch {
+              setStatus("Press Ctrl+V to paste from Excel");
+            }
+          }}
+          className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
+          title="Paste rows copied from Excel (Ctrl+V)"
+        >
+          📋 Paste
+        </button>
+        <button
           onClick={() => setColsOpen(true)}
           className="shrink-0 rounded border border-[#c8c8c8] bg-white px-2 py-0.5 font-medium text-slate-700 hover:border-[#217346] hover:bg-[#e6f2ec]"
           title="Show/hide, rename, reorder and add your own columns for this portfolio"
@@ -1680,6 +1986,8 @@ export default function PortfolioSheet({
           ref={gridRef}
           tabIndex={0}
           onKeyDown={onGridKeyDown}
+          onPaste={onGridPaste}
+          onMouseUp={() => setDragSel(false)}
           className="outline-none"
           style={{ width: totalWidth }}
         >
@@ -1875,11 +2183,23 @@ export default function PortfolioSheet({
                     return (
                       <div
                         key={col.key}
-                        onClick={() => {
-                          if (!isEditing) {
-                            if (editing) commitEdit("stay");
+                        onMouseDown={(e) => {
+                          if (isEditing) return;
+                          if (editing) commitEdit("stay");
+                          if (e.shiftKey) {
+                            // Extend the range from the existing anchor.
+                            setAnchor((a) => a ?? { r: sel.r, c: sel.c });
                             setSel({ r: ri, c: ci });
+                          } else {
+                            setAnchor(null);
+                            setSel({ r: ri, c: ci });
+                            setDragSel(true);
                           }
+                        }}
+                        onMouseEnter={() => {
+                          if (!dragSel || isEditing) return;
+                          setAnchor((a) => a ?? { r: sel.r, c: sel.c });
+                          setSel({ r: ri, c: ci });
                         }}
                         onDoubleClick={() => startEditing(ri, ci)}
                         title={col.key === "livePrice" ? quoteTooltip(q) : undefined}
@@ -1898,8 +2218,16 @@ export default function PortfolioSheet({
                               : "bg-[#f7f9f8]"
                             : ""
                         } ${
+                          !isSel && inRange(ri, ci)
+                            ? isIndia
+                              ? "bg-amber-100/70"
+                              : "bg-emerald-100/70"
+                            : ""
+                        } ${
                           isSel
-                            ? `${frozen ? "z-20" : "z-[5]"} outline outline-2 -outline-offset-1 outline-[#217346]`
+                            ? `${frozen ? "z-20" : "z-[5]"} outline outline-2 -outline-offset-1 ${
+                                isIndia ? "outline-[#b45309]" : "outline-[#217346]"
+                              }`
                             : ""
                         }`}
                         style={{
@@ -2147,6 +2475,16 @@ export default function PortfolioSheet({
           Long-term (held &gt; 1 yr)
         </span>
         <span className="ml-auto shrink-0">
+          {rangeCount > 1 && (
+            <span className="mr-2 rounded bg-white/20 px-1.5 font-semibold">
+              {range.r2 - range.r1 + 1}R × {range.c2 - range.c1 + 1}C selected
+            </span>
+          )}
+          {clipNote && (
+            <span className="mr-2 rounded bg-white px-1.5 font-semibold text-[#217346]">
+              {clipNote}
+            </span>
+          )}
           {filtersActive
             ? `${matchCount}/${marketCount} holdings (filtered)`
             : `${matchCount} holding${matchCount === 1 ? "" : "s"}`}
