@@ -121,19 +121,28 @@ export default function ColumnSettings({
                   {!meta.editable && (
                     <span className="shrink-0 text-[9px] text-slate-400">ƒ</span>
                   )}
-                  <input
-                    type="number"
-                    value={c.width}
-                    min={50}
-                    max={400}
-                    onChange={(e) => {
-                      const cols = [...draft.columns];
-                      cols[i] = { ...c, width: Number(e.target.value) || meta.width };
-                      setDraft({ ...draft, columns: cols });
-                    }}
-                    className="w-14 shrink-0 rounded border border-slate-200 px-1 py-0.5 text-right tabular-nums"
-                    title="Width in pixels"
-                  />
+                  {c.key === "symbol" ? (
+                    <span
+                      className="w-14 shrink-0 text-center text-[10px] text-slate-400"
+                      title="Symbol width fits the longest ticker automatically"
+                    >
+                      auto
+                    </span>
+                  ) : (
+                    <input
+                      type="number"
+                      value={c.width}
+                      min={50}
+                      max={400}
+                      onChange={(e) => {
+                        const cols = [...draft.columns];
+                        cols[i] = { ...c, width: Number(e.target.value) || meta.width };
+                        setDraft({ ...draft, columns: cols });
+                      }}
+                      className="w-14 shrink-0 rounded border border-slate-200 px-1 py-0.5 text-right tabular-nums"
+                      title="Width in pixels"
+                    />
+                  )}
                   <div className="flex shrink-0 flex-col leading-none">
                     <button
                       onClick={() => move(i, -1)}

@@ -12,6 +12,7 @@ import type { SaleRow as SoldRecord } from "./SoldSection";
 import type { SheetData } from "@/lib/export";
 import ColumnSettings from "./ColumnSettings";
 import SellDialog, { type SellResult } from "./SellDialog";
+import SymbolInput from "./SymbolInput";
 import {
   BUILTIN_META,
   colLetter,
@@ -544,6 +545,32 @@ export default function PortfolioSheet({
   );
 
   /** Visible columns for this sheet, in the user's chosen order. */
+  /**
+   * Width needed by the Symbol column: the longest ticker in this market,
+   * plus room for an NSE/BSE badge and cell padding.
+   */
+  const symbolWidth = useMemo(() => {
+    const CHAR_W = 7.1; // ~7px per char at 11.5px semibold tabular text
+    const PADDING = 14; // cell padding + frozen border
+    const BADGE_W = 30; // "NSE" / "BSE" chip incl. its margin
+    const MIN = 88;
+    const MAX = 240;
+
+    let longest = "Symbol".length; // never narrower than the header
+    let needsBadge = false;
+    for (const r of rows) {
+      const symbol = r.symbol.trim();
+      if (!symbol) continue;
+      const q = quotes[symbol.toUpperCase()];
+      if ((currencyOf(r, q) === "INR" ? "INR" : "USD") !== market) continue;
+      if (symbol.length > longest) longest = symbol.length;
+      if (exchangeOf(symbol, q)) needsBadge = true;
+    }
+    const w =
+      Math.ceil(longest * CHAR_W) + PADDING + (needsBadge ? BADGE_W : 0);
+    return Math.min(MAX, Math.max(MIN, w));
+  }, [rows, quotes, market]);
+
   const COLS: ColDef[] = useMemo(() => {
     const out: ColDef[] = [];
     for (const c of config.columns) {
@@ -569,8 +596,13 @@ export default function PortfolioSheet({
         custom: true,
       });
     }
+    // Auto-fit the Symbol column to its longest ticker (plus any NSE/BSE
+    // badge), so it never truncates and never wastes horizontal space.
+    const sym = out.find((c) => c.key === "symbol");
+    if (sym) sym.width = symbolWidth;
+
     return out.map((c, i) => ({ ...c, letter: colLetter(i) }));
-  }, [config]);
+  }, [config, symbolWidth]);
 
   // Pending sell, driving the single-window sell dialog.
   const [sellReq, setSellReq] = useState<{
@@ -705,6 +737,44 @@ export default function PortfolioSheet({
     }));
   }, [market, dayFilter, totalFilter, sortBy, visibleRows.length]);
 
+  /**
+   * Persist company names resolved from live quotes. The grid falls back to
+   * quote.shortName for display, but the value must also reach the database
+   * so it survives reloads, exports and offline use.
+   */
+  const backfilledNames = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    const pending = rows.filter((r) => {
+      if (!r.symbol.trim() || r.name.trim()) return false;
+      if (backfilledNames.current.has(r.id)) return false;
+      return !!quotes[r.symbol.toUpperCase()]?.shortName;
+    });
+    if (pending.length === 0) return;
+
+    for (const r of pending) backfilledNames.current.add(r.id);
+    const patches = pending.map((r) => ({
+      id: r.id,
+      name: quotes[r.symbol.toUpperCase()]!.shortName as string,
+    }));
+
+    setRows((prev) =>
+      prev.map((r) => {
+        const p = patches.find((x) => x.id === r.id);
+        return p ? { ...r, name: p.name } : r;
+      })
+    );
+
+    void Promise.all(
+      patches.map((p) =>
+        fetch(`/api/holdings/${p.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: p.name }),
+        }).catch(() => null)
+      )
+    );
+  }, [rows, quotes]);
+
   // Report holding count up to the workbook (for the tab badge).
   useEffect(() => {
     onCountChange?.(rows.length);
@@ -804,7 +874,11 @@ export default function PortfolioSheet({
   );
 
   const commitEdit = useCallback(
-    (move: "down" | "up" | "right" | "left" | "stay" = "stay") => {
+    (
+      move: "down" | "up" | "right" | "left" | "stay" = "stay",
+      /** Company name from a picked autocomplete suggestion. */
+      pickedName?: string
+    ) => {
       setEditing((ed) => {
         if (!ed) return null;
         const col = COLS[ed.c];
@@ -820,7 +894,11 @@ export default function PortfolioSheet({
                 updated.custom = { ...(r.custom ?? {}), [key]: value };
                 return updated;
               }
-              if (key === "symbol") updated.symbol = normaliseSymbol(value, market);
+              if (key === "symbol") {
+                updated.symbol = normaliseSymbol(value, market);
+                // A picked suggestion also gives us the company name.
+                if (pickedName && !updated.name.trim()) updated.name = pickedName;
+              }
               else if (key === "name") updated.name = value;
               else if (key === "quantity") updated.quantity = String(num(value));
               else if (key === "buyPrice") updated.buyPrice = String(num(value));
@@ -830,8 +908,42 @@ export default function PortfolioSheet({
             })
           );
           void persistCell(row.id, key, value);
+          if (key === "symbol" && pickedName && !row.name.trim()) {
+            void fetch(`/api/holdings/${row.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: pickedName }),
+            }).catch(() => null);
+          }
           if (key === "symbol" && value.trim()) {
-            void refreshQuotes([normaliseSymbol(value, market)]);
+            // Fetch the quote, then store the resolved company name so the
+            // database always carries it (not just the on-screen fallback).
+            const sym = normaliseSymbol(value, market);
+            void (async () => {
+              await refreshQuotes([sym]);
+              try {
+                const res = await fetch(
+                  `/api/quotes?symbols=${encodeURIComponent(sym)}`
+                );
+                if (!res.ok) return;
+                const data = await res.json();
+                const nm: string | undefined =
+                  data?.quotes?.[sym]?.shortName ?? undefined;
+                if (!nm) return;
+                const current = rowsRef.current.find((r) => r.id === row.id);
+                if (!current || current.name.trim()) return;
+                setRows((prev) =>
+                  prev.map((r) => (r.id === row.id ? { ...r, name: nm } : r))
+                );
+                await fetch(`/api/holdings/${row.id}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ name: nm }),
+                });
+              } catch {
+                /* name stays blank; the backfill effect will retry */
+              }
+            })();
           }
         }
         return null;
@@ -2045,6 +2157,8 @@ export default function PortfolioSheet({
                               : "bg-emerald-100/70"
                             : ""
                         } ${
+                          isEditing && col.key === "symbol" ? "z-40" : ""
+                        } ${
                           isSel
                             ? `${frozen ? "z-20" : "z-[5]"} outline outline-2 -outline-offset-1 ${
                                 isIndia ? "outline-[#b45309]" : "outline-[#217346]"
@@ -2059,7 +2173,23 @@ export default function PortfolioSheet({
                           ...(frozen ? { left: ROW_NUM_W } : {}),
                         }}
                       >
-                        {isEditing ? (
+                        {isEditing && col.key === "symbol" ? (
+                          <SymbolInput
+                            value={editing.value}
+                            market={market}
+                            align={col.align}
+                            onChange={(v) =>
+                              setEditing((ed) => (ed ? { ...ed, value: v } : ed))
+                            }
+                            onCommit={(move, picked) =>
+                              commitEdit(move, picked?.name)
+                            }
+                            onCancel={() => {
+                              setEditing(null);
+                              gridRef.current?.focus({ preventScroll: true });
+                            }}
+                          />
+                        ) : isEditing ? (
                           <input
                             ref={inputRef}
                             value={editing.value}
@@ -2069,9 +2199,9 @@ export default function PortfolioSheet({
                             onKeyDown={onInputKeyDown}
                             onBlur={() => commitEdit("stay")}
                             placeholder={col.key === "buyDate" ? "YYYY-MM-DD" : ""}
-                            className={`absolute inset-0 h-full w-full border-2 border-[#217346] bg-white px-1 outline-none ${
-                              col.align === "right" ? "text-right" : "text-left"
-                            }`}
+                            className={`absolute inset-0 h-full w-full border-2 bg-white px-1 outline-none ${
+                              isIndia ? "border-[#b45309]" : "border-[#217346]"
+                            } ${col.align === "right" ? "text-right" : "text-left"}`}
                           />
                         ) : (
                           <>

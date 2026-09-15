@@ -251,15 +251,49 @@ export default function SoldSection({
   const [dropCol, setDropCol] = useState<ColKey | null>(null);
   const ccy = market;
 
+  /**
+   * Width for the Symbol column: longest ticker + NSE/BSE badge + the
+   * inline ↩ / 🗑 action buttons that live in this cell.
+   */
+  const symbolWidth = useMemo(() => {
+    const CHAR_W = 7.1;
+    const PADDING = 14;
+    const BADGE_W = 30;
+    const ACTIONS_W = 46; // ↩ and 🗑 buttons incl. gaps
+    const MIN = 140;
+    const MAX = 260;
+
+    let longest = "Symbol".length;
+    let needsBadge = false;
+    for (const r of rows) {
+      const symbol = r.symbol.trim();
+      if (!symbol) continue;
+      if (symbol.length > longest) longest = symbol.length;
+      if (exchangeOf(symbol)) needsBadge = true;
+    }
+    const w =
+      Math.ceil(longest * CHAR_W) +
+      PADDING +
+      ACTIONS_W +
+      (needsBadge ? BADGE_W : 0);
+    return Math.min(MAX, Math.max(MIN, w));
+  }, [rows]);
+
   /** Columns in the user's chosen order (Symbol stays pinned first). */
   const cols = useMemo(() => {
-    const byKey = new Map(COLS.map((c) => [c.key, c]));
+    const byKey = new Map(
+      COLS.map((c) => [
+        c.key,
+        c.key === "symbol" ? { ...c, width: symbolWidth } : c,
+      ])
+    );
     const out = order.map((k) => byKey.get(k)).filter((c): c is ColDef => !!c);
-    for (const c of COLS) if (!order.includes(c.key)) out.push(c);
+    for (const c of COLS)
+      if (!order.includes(c.key)) out.push(byKey.get(c.key) ?? c);
     const si = out.findIndex((c) => c.key === "symbol");
     if (si > 0) out.unshift(out.splice(si, 1)[0]);
     return out;
-  }, [order]);
+  }, [order, symbolWidth]);
 
   const toggleSort = useCallback((key: ColKey) => {
     setSortBy((cur) => {
