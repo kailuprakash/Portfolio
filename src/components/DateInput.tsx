@@ -73,10 +73,24 @@ export default function DateInput({
   const textRef = useRef<HTMLInputElement>(null);
   const pickerRef = useRef<HTMLInputElement>(null);
   const [touched, setTouched] = useState(false);
+  /** True while the native calendar is open, so blur must not commit. */
+  const pickerOpen = useRef(false);
 
   useEffect(() => {
     textRef.current?.focus({ preventScroll: true });
     textRef.current?.select();
+  }, []);
+
+  // The native picker steals window focus. When focus returns without a
+  // selection (user pressed Esc or clicked away), resume text editing.
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (!pickerOpen.current) return;
+      pickerOpen.current = false;
+      setTimeout(() => textRef.current?.focus({ preventScroll: true }), 0);
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
   }, []);
 
   const iso = useMemo(() => parseDateInput(value), [value]);
@@ -85,10 +99,14 @@ export default function DateInput({
   const openPicker = () => {
     const el = pickerRef.current;
     if (!el) return;
-    // showPicker() is supported in modern browsers; click() is the fallback.
+    pickerOpen.current = true;
     const withPicker = el as HTMLInputElement & { showPicker?: () => void };
-    if (typeof withPicker.showPicker === "function") withPicker.showPicker();
-    else el.click();
+    try {
+      if (typeof withPicker.showPicker === "function") withPicker.showPicker();
+      else el.focus();
+    } catch {
+      el.focus();
+    }
   };
 
   return (
@@ -118,41 +136,58 @@ export default function DateInput({
           }
         }}
         onBlur={() => {
-          // Ignore blur caused by clicking the calendar button.
+          // Never commit while the calendar is open — it would unmount the
+          // editor and close the picker before a date can be chosen.
           setTimeout(() => {
-            if (document.activeElement !== pickerRef.current) onCommit("stay");
-          }, 100);
+            if (pickerOpen.current) return;
+            if (document.activeElement === pickerRef.current) return;
+            if (document.activeElement === textRef.current) return;
+            onCommit("stay");
+          }, 150);
         }}
         placeholder="DD-MM-YYYY"
-        title="Type a date (DD-MM-YYYY or YYYY-MM-DD) or click 📅 to pick"
+        title="Type a date (DD-MM-YYYY or YYYY-MM-DD), or click 📅 / press Alt+↓ to pick"
         className={`absolute inset-0 h-full w-full border-2 bg-white py-0 pl-1 pr-6 outline-none ${
           invalid ? "border-red-500 text-red-600" : accent
         }`}
       />
 
-      {/* Calendar button + hidden native date input that provides the picker */}
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={openPicker}
-        title="Open calendar"
-        className="absolute right-0 top-0 z-10 flex h-full w-6 items-center justify-center text-[11px] hover:bg-slate-100"
-      >
+      {/*
+        The native date input sits on top of the calendar icon at full size,
+        transparent. Clicking it opens the browser picker as a genuine user
+        gesture on the element itself — far more reliable than showPicker()
+        against a zero-sized node.
+      */}
+      <span className="pointer-events-none absolute right-0 top-0 z-20 flex h-full w-6 items-center justify-center text-[11px]">
         📅
-      </button>
+      </span>
       <input
         ref={pickerRef}
         type="date"
         value={iso ?? ""}
+        onMouseDown={() => {
+          pickerOpen.current = true;
+        }}
+        onFocus={() => {
+          pickerOpen.current = true;
+        }}
         onChange={(e) => {
           setTouched(true);
-          onChange(e.target.value);
-          // Picking from the calendar is an explicit choice — commit it.
+          pickerOpen.current = false;
+          const picked = e.target.value;
+          onChange(picked);
+          // Commit the chosen date once state has flushed.
           setTimeout(() => onCommit("down"), 0);
         }}
-        className="pointer-events-none absolute bottom-0 right-0 h-0 w-0 opacity-0"
-        tabIndex={-1}
-        aria-hidden
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            pickerOpen.current = false;
+            textRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        title="Pick a date"
+        className="absolute right-0 top-0 z-30 h-full w-6 cursor-pointer opacity-0"
       />
 
       {invalid && (

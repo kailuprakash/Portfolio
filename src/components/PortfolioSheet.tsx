@@ -1911,6 +1911,9 @@ export default function PortfolioSheet({
         ref={scrollRef}
         className="flex-1 overflow-auto bg-white"
         onMouseDown={(e) => {
+          // While a cell editor is open it owns the keyboard — never steal
+          // focus from it (this would close the date picker mid-interaction).
+          if (editing) return;
           // Only grab keyboard focus when the click is inside the holdings
           // grid — clicks in the sold section below must keep their own focus.
           if (gridRef.current?.contains(e.target as Node)) {
